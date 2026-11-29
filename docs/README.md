@@ -1,6 +1,6 @@
 # 文档状态与开发依据
 
-更新日期：2026年11月18日。当前设计版本：V1.2 修订2，目录沿用`spec-v1`；2026-10-28已补充分层和研究诊断，并修正约束完整性、授权/有序消费及验收边界。2026-10-30增加概念、端到端时序及既有验收映射；2026-11-02按agent-service实际源码细化逻辑架构、Host/应用接入、来源及使用控制链、确定性路径与验收变体。沿用Memory API/schema、检索模型/RRF参数、数值SLO及A/B/C范围，仍无服务实现或真实集成验收。
+设计索引基线为 2026-11-18 的 V1.2 修订2，目录沿用 `spec-v1`。2026-10-28 补充分层、研究诊断以及约束完整性、授权/有序消费和验收边界。2026-10-30 增加概念、端到端时序及验收映射。2026-11-02 按 agent-service 实际源码细化逻辑架构、Host 和应用接入、来源及使用控制、确定性路径与验收变体。实现进度见[开发交接说明第 1 节](cross-computer-handoff.md#1-当前到底交付了什么)。
 
 2026-11-08新增[Anthropic Agent Memory设计评估](../research/anthropic-agent-memory-review.md)，随后按授权将写入策略可选对照、后台维护成本及摊销口径补入04，在06中明确定向派生复核属于C并同步既有验收变体。继续采用修订2，API、数据模型、首发A及现有数值门槛不变；未启用扩展不成为首发前置。
 
@@ -27,6 +27,8 @@
 同日在[Hindsight接入Handbook第7节](handbooks/hindsight-agent-service-integration.md#7-路线b的待开发工作包)补充宿主规则、主Agent与抽取/归纳模型的分工，recall/retain决策、turn/step频率、AgentLoop时序及固定源码改造位置。retain提交、operation轮询、后台归纳与可选reflect分别计数；说明POC文档后过滤和正式来源排除的差异，动态适配及完整生命周期仍待开发。
 
 同日新增[Hindsight生产环境部署Handbook](handbooks/hindsight-production-deployment.md)：说明远程PostgreSQL及检索扩展、TLS与密码文件、远程模型、独立迁移、API/worker分离和多实例运维。原版共享PG任务队列与多worker能力按固定源码说明，未知付费调用、业务授权和完整生命周期另列边界；生产样例仍待隔离环境实际验收。
+
+2026-11-27 补充 [Agent 与记忆系统的 Dreaming 实现调研](../research/agent-memory-dreaming-survey.md)，对照十个项目的触发、来源、写回和审计。对本项目的映射见 06 的 C 阶段复核和 002 单主题回顾草案。
 
 **整体方案从[V1整体方案与开发入口](spec-v1/README.md)开始；核心使用00–04，持久聊天接入另执行06，不使用下面两份历史方案的接口草案。**
 

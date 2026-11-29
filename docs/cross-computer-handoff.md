@@ -1,18 +1,18 @@
 # 跨电脑开发交接说明
 
-最近核对日期为 2026-11-25（America/Los_Angeles）。换电脑时按第 1–7 节上手，再将[接续 Prompt](continuation-prompt.md)发给新聊天。第 8 节起是按日期保留的核查与交付记录。后续以实际 checkout 和[现行合同](spec-v1/README.md)为准。
+最近核对日期为 2026-11-28（America/Los_Angeles）。换电脑时按第 1–7 节上手，再将[接续 Prompt](continuation-prompt.md)发给新聊天。第 8 节起是按日期保留的核查与交付记录。后续以实际 checkout 和[现行合同](spec-v1/README.md)为准。
 
 ## 1 当前到底交付了什么
 
 2026-11-25，Mono `DIANDI-001` 工作树在 `mono/DIANDI-001 / 496dac7183f15ab4858b1a94db091dafd27868d1` 完成首个 D1 子集。已提供独立 HTTP 服务及显式迁移，隔离 PostgreSQL 17.12 上的 7 条场景全部通过。范围包括可信来源写入、同键回执、有序导入、取证屏障及重启恢复。完整 D1 和真实产品接入分别跟踪。 [D1 实施方案](../changes/001-first-slice/tasks.md) · [验收记录](../changes/001-first-slice/verification.md)
 
-**先核对实际分支和工作树。** 当前首段实现留在 Mono 任务工作树，依赖锁文件随候选保留。按[首段验收计划](../changes/001-first-slice/test-plan.md)准备专用 PostgreSQL 17 和合成资料。
+2026-11-27 在本地 `main / be6acd0` 核对，首段实现的 `src/`、`db/migrations/`、`test/contract/` 和 `apps/record-service/` 已进入当前 checkout。复现时按[首段验收计划](../changes/001-first-slice/test-plan.md)准备专用 PostgreSQL 17 和合成资料。
 
 DIANDI-001 的独立产品入口 `apps/record-service` 已用本地签名发行器、实际 Memory 和隔离 PostgreSQL 通过 AC08。仓内工作流已加入 `record-service-ac08`，远端候选运行和分支必需检查设置随发布核对。 [启动与身份配置](../changes/001-first-slice/record-service-design.md#启动和运行身份) · [产品侧验收](../changes/001-first-slice/verification.md#ac08-recordservice-交付验收)
 
 换机以 [GitHub 仓库的 `main`](https://github.com/zhgqwx-del/mem-you-service/tree/main) 和实际 checkout 为准。STDD/SDD 从首次接入到本次升级的基线与验证证据见[第 40 节](#40-2026-11-18-stddsdd-接入)和[第 41 节](#41-2026-11-19-stddsdd-升级)。
 
-| 内容 | 2026-11-19 核查结果 |
+| 内容 | 2026-11-19 历史快照 |
 |---|---|
 | 当前设计 | V1.2 修订2。项目规则随根目录 `AGENTS.md` 交接，现行合同、审查及研究入口见[文档索引](README.md) |
 | STDD/SDD 协作 | 已接入 team 配置及 7 个 Codex 技能，升级至上游 v1.5.0，见[升级记录](#41-2026-11-19-stddsdd-升级)。克隆后可从[项目入口](stdd/project.md)接续，首个实施切片待确定 |
@@ -844,3 +844,10 @@ git diff --check
 
 - 002 作为 C 阶段设计基线留在 [在途变更目录](../changes/002-single-topic-review/change.md)。收尾复核补清来源覆盖缺口分层与运行截断诊断、封存 P95 通过条件。实施、样本采集、运行及实证门槛仍待后续。现行合同与 001 切片沿用原版本。
 - 提交目标为 `origin/main`。用明确 refspec 刷新目标后，远端跟踪引用与本地设计基线同为 `5c62267dc725ab8fec0ccf8dd86d57ebbf858412`，分叉计数 0/0。重跑草案追踪、链接和空白检查、仓库追踪及合同范围检查。设计交付提交以包含本节的 Git 历史为准。 [最终文档复核](../changes/002-single-topic-review/verification.md#运行记录)
+
+## 44 2026-11-27 Agent Dreaming 调研
+
+- 在干净的本地 `main / be6acd0d981ce805101269e6ca2983b071f1e4a0` 上通过 `git status --short --branch`、`git rev-parse HEAD` 和服务目录检查确认当前实现。新增[调研报告](../research/agent-memory-dreaming-survey.md)，用公开资料核对十个原生、托管或明确发布的实现，并补了相邻流程与插件的对照。
+- 调研对应 C 阶段的有界取证、派生复核、审计与成本。002 继续作为用户发起的单主题回顾草案。Dreaming 调度和启用策略尚未立项。报告记录了源码版本和资料缺口，外部系统部署、付费调用及效果实测均待独立验证。
+- 通过 `git diff --check`、`git diff --exit-code -- docs/spec-v1 changes src apps` 和 `python3 -B -` 的文档检查，核对空白、范围、十项主案例、仓内链接及 Mermaid 围栏。
+- 2026-11-28 提交前用 `git fetch origin refs/heads/main:refs/remotes/origin/main` 刷新目标。`origin/main` 与本地提交基线同为 `be6acd0d981ce805101269e6ca2983b071f1e4a0`，分叉计数 0/0。复核补充了 Honcho v3.7.0 的保留策略、ReMe 的重扫窗口和 Hindsight 的后台归纳条件，并复跑文档范围、链接及空白检查。交付内容见包含本记录的本地 `main` 提交。
