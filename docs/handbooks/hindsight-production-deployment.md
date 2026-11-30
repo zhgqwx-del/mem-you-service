@@ -61,7 +61,7 @@ REVOKE CREATE ON SCHEMA public FROM PUBLIC;
 CREATE SCHEMA hindsight AUTHORIZATION hindsight_service;
 ```
 
-示例以专用非超级用户作为应用schema及表的owner。运行时会按bank惰性建立向量索引，不能仅授予已有表的SELECT/INSERT/UPDATE/DELETE就宣称可运行。迁移步骤独占并不意味着运行角色已经纯DML化；如组织要求严格分离迁移owner与运行角色，须先完成动态DDL/索引的预建、授权和回归，必要时调整引擎。不要为绕过权限问题授予数据库超级用户。[bank索引创建][bank-ddl]、[迁移入口][migration-cli]。
+示例以专用非超级用户作为应用 schema 及表的 owner。pgvector 默认在建 bank 时向共享 `memory_units` 添加三个局部向量索引。配置正数 `HINDSIGHT_API_VECTOR_INDEX_MIN_ROWS` 后，达到阈值的事实类型由 worker 建索引。两种配置都需要负责索引的运行角色具备相应 DDL 权限。如组织要求严格分离迁移 owner 与运行角色，须先完成动态 DDL/索引的预建、授权和回归，必要时调整引擎。多用户部署的容量证据、阈值和压测维度见[专项调研 §5.2](../../research/hindsight-design-review.md#52-bank-数量表索引与容量)。 [固定版索引配置][bank-ddl] · [迁移入口][migration-cli]
 
 样例使用无密码DSN，并明确指定CA与passfile：
 
@@ -386,7 +386,7 @@ touch "$HINDSIGHT_BACKUP_DIR/EXPORT_COMPLETED"
 [pg-backend]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/engine/db/postgresql.py#L299
 [migrations]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/migrations.py#L412
 [migration-cli]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/admin/cli.py#L640
-[bank-ddl]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L18198
+[bank-ddl]: https://raw.githubusercontent.com/vectorize-io/hindsight/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/config.py#L2272
 [worker-main]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/worker/main.py#L247
 [asyncpg-api]: https://magicstack.github.io/asyncpg/current/api/index.html#asyncpg.connect
 [pgpass]: https://www.postgresql.org/docs/17/libpq-pgpass.html

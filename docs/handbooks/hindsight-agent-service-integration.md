@@ -83,10 +83,12 @@ function hindsightBankId({ tenantId, userId, projectId }) {
 | 操作 | 方法和路径 | 注意事项 |
 |---|---|---|
 | 召回 | `POST /v1/default/banks/{bank_id}/memories/recall` | `types`省略时包含observation；POC先明确只读world |
-| 写入 | `POST /v1/default/banks/{bank_id}/memories` | body为items数组；`async:true`返回操作引用 |
+| 写入记忆（retain） | `POST /v1/default/banks/{bank_id}/memories` | 正文为 `items` 数组。`async: true` 返回操作引用 |
 | 核对异步操作 | `GET /v1/default/banks/{bank_id}/operations/{operation_id}` | 读取status，HTTP200不等于completed |
 | 读取原文档 | `GET /v1/default/banks/{bank_id}/documents/{document_id}` | 文档必须仍获授权；不要把正文写到公共日志 |
 | 删除文档 | `DELETE /v1/default/banks/{bank_id}/documents/{document_id}` | 管理/生命周期动作；不是宿主清理回执 |
+
+`retain` 是写入操作名，`POST …/memories` 是它的 REST 路由。默认 `replace` 用提交的正文更新指定 `document_id` 的完整文档。实时会话使用 `items[].update_mode: "append"` 时，用同一 `document_id` 提交新增消息。Hermes 插件的轮末自动写入和显式 `hindsight_retain` 都走这条路由，自动追加与显式单项写入的字段见[专项调研 §5.6](../../research/hindsight-design-review.md#56-hermes-写入调用链与-http-路由)，会话报文见[§5.5](../../research/hindsight-design-review.md#55-hindsight-retain-api-的会话与工具内容)。
 
 下面的单次请求函数用于说明App模块应放在哪里，尚未接入任何项目。它限制响应字节、不跟随重定向、没有自动重试；配置中的baseUrl、key、bankId须事先可信解析。请求失败只给出受控错误，不回显正文或header：
 
@@ -518,7 +520,9 @@ sequenceDiagram
 
 ## 8 路线C的MCP与SDK边界
 
-Hindsight与Mem0 OSS不同，它已有内置HTTP MCP，单bank端点是`http://127.0.0.1:18889/mcp/{bank_id}/`，多bank端点为`/mcp/`。可信App先选定bank和凭证，再交给受控MCP注册；不能把多bank工具及共享key直接开放给模型或终端用户。[内置MCP][hs-mcp]。
+Hindsight 1.2.1 默认在同一个 API 服务上提供 REST 和 HTTP MCP。支持远程 HTTP MCP 的外部 Agent 可以直接连接可达的 `https://<host>/mcp/{bank_id}/`，按部署配置发送 `Authorization: Bearer <token>`。同一连接的工具调用沿用 URL 中的 bank，工具参数无需再传 `bank_id`。`/mcp/` 是多 bank 入口，适合明确获授多 bank 权限的调用方。启用相应工具后，Agent 可通过 MCP 调用 `recall`、`retain`、`reflect`。 [官方 1.2 MCP 文档][hs-mcp] · [固定版默认配置][hs-mcp-defaults]
+
+点滴的可信后端先根据已验证的 owner 选择 bank，再给 Agent 配置连接。单 bank URL 约束该连接的目标，逐用户访问权由后端网关或实际部署的认证和授权策略控制。内置共享 key 可访问同一 schema 内多个 bank，应留在可信服务端。仓内单机模板将 API 绑定到 `127.0.0.1:18889`，仅开放 `recall` 这个 MCP 工具。生产模板设置 `HINDSIGHT_API_MCP_ENABLED=false`，对外开放需显式启用 API 端的 MCP 及受控网关路径。 [单机模板](examples/hindsight/compose.yaml) · [生产模板](examples/hindsight/production/compose.yaml) · [固定版认证实现][hs-mcp-auth]
 
 未来合成只读实验可以在Hindsight侧将工具限制为`recall`，再通过agent-service现有HTTP MCP注册/挂载流程连接固定bank。Hindsight实际bank配置报文为：
 
@@ -576,7 +580,9 @@ Hindsight官方SDK和LLM wrapper也不能直接包裹当前SessionHost：现有p
 [hs-orchestrator]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/engine/retain/orchestrator.py#L4423
 [hs-delete]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L11616
 [hs-refresh]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L21643
-[hs-mcp]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-docs/docs/developer/mcp-server.md
+[hs-mcp]: https://hindsight.vectorize.io/1.2/developer/mcp-server
+[hs-mcp-defaults]: https://raw.githubusercontent.com/vectorize-io/hindsight/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/config.py#L1717
+[hs-mcp-auth]: https://raw.githubusercontent.com/vectorize-io/hindsight/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/extensions/builtin/tenant.py#L71
 [hs-mcp-tools]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/mcp_tools.py#L847
 [hs-recall-request]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/api/http.py#L609
 [hs-recall-engine]: https://github.com/vectorize-io/hindsight/blob/b92ceb180e349a456d2b5454575067b6ff0f6306/hindsight-api-slim/hindsight_api/engine/memory_engine.py#L9573

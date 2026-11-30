@@ -1,6 +1,6 @@
 # 跨电脑开发交接说明
 
-最近核对日期为 2026-11-28（America/Los_Angeles）。换电脑时按第 1–7 节上手，再将[接续 Prompt](continuation-prompt.md)发给新聊天。第 8 节起是按日期保留的核查与交付记录。后续以实际 checkout 和[现行合同](spec-v1/README.md)为准。
+最近核对日期为 2026-11-29（America/Los_Angeles）。换电脑时按第 1–7 节上手，再将[接续 Prompt](continuation-prompt.md)发给新聊天。第 8 节起是按日期保留的核查与交付记录。后续以实际 checkout 和[现行合同](spec-v1/README.md)为准。
 
 ## 1 当前到底交付了什么
 
@@ -851,3 +851,42 @@ git diff --check
 - 调研对应 C 阶段的有界取证、派生复核、审计与成本。002 继续作为用户发起的单主题回顾草案。Dreaming 调度和启用策略尚未立项。报告记录了源码版本和资料缺口，外部系统部署、付费调用及效果实测均待独立验证。
 - 通过 `git diff --check`、`git diff --exit-code -- docs/spec-v1 changes src apps` 和 `python3 -B -` 的文档检查，核对空白、范围、十项主案例、仓内链接及 Mermaid 围栏。
 - 2026-11-28 提交前用 `git fetch origin refs/heads/main:refs/remotes/origin/main` 刷新目标。`origin/main` 与本地提交基线同为 `be6acd0d981ce805101269e6ca2983b071f1e4a0`，分叉计数 0/0。复核补充了 Honcho v3.7.0 的保留策略、ReMe 的重扫窗口和 Hindsight 的后台归纳条件，并复跑文档范围、链接及空白检查。交付内容见包含本记录的本地 `main` 提交。
+
+## 45 2026-11-28 Hindsight 多用户与 bank 调研
+
+- 通过 `git status --short --branch` 和 `git rev-parse HEAD` 核对干净的起点 `main / d6f82d86e6e0f2e982ff3c227130e9c17e1bc513`。用 `rg` 核对部署与接入手册及现行合同，通过官方文档和固定上游 `b92ceb1` 的认证、召回及 bank 列表源码确认行为。 [调研报告 §5.1](../research/hindsight-design-review.md#51-多用户与-memory-bank)
+- 本仓自托管模板的共享 key 进入单一 schema，可由可信后端为不同 owner 选择各自的 bank。需要独立 schema 时，可采用租户扩展。Cloud 的 bank 范围 key 可授权一个或多个 bank。点滴接入仍需依据身份、grant、域及陈述对象控制读写和交付。
+- 用 `git diff --check` 和 `python3 -B -` 核对文档范围、引用与仓内锚点。证据为静态核查。部署后的跨用户拒绝、同用户跨会话复用和共享权限撤回待用隔离环境验证。
+
+### 45.1 Bank 容量与 API 路由复核
+
+- 继续在 `main / d6f82d8` 工作区核对固定版配置、引擎、REST 路由以及上游公开测试，保留第 45 节已有改动。共享 `memory_units` 的默认每 bank 三个局部向量索引存在规划和对象锁瓶颈。正阈值可将小 bank 留在 B-tree 加精确向量计算的路径。正阈值下十万至百万 bank 的混合流量、删除、worker 恢复和成本待隔离压测。 [容量对照与验证维度](../research/hindsight-design-review.md#52-bank-数量表索引与容量)
+- 后端可以从可信 owner 本地解析 `bank_id` 后直接调用 retain、recall 或 reflect。首次写入可以建 bank，未创建时的读取按 `404` 处理。通过 `git diff --check` 和 `python3 -B -` 核对新增文档链接、空白和容量估算。 [调用与冷启动约定](../research/hindsight-design-review.md#53-多用户-api-与-bank_id-路由)
+
+### 45.2 内置 MCP 与外部 Agent 连接
+
+- 按 Hindsight 1.2.1 官方文档、固定版默认及认证源码复核。API 服务内置 HTTP MCP，支持的外部 Agent 可连接可达的单 bank URL 并提交授权凭证。通过 `rg` 核对单机模板的本机绑定和 `recall` 工具限制，以及生产模板的显式禁用设置。通过 `git diff --check` 和 `python3 -B -` 核对文档引用。后续实际开放时验证客户端握手、工具权限和网关路由。 [接入手册 §8](handbooks/hindsight-agent-service-integration.md#8-路线c的mcp与sdk边界)
+
+### 45.3 Retain 到 observation 的时序
+
+- 在 `main / d6f82d8` 核对 Hindsight 固定版事实写入后的归纳入队、worker 轮询配置、归纳决策及 Operations 文档。单机和生产模板的 observations 与自动归纳都默认关闭。使用 `git diff --check` 和 `python3 -B -` 核对文档。需要延迟基线时，按源 fact ID 分别测事实可读及 observation 可读，两者的端到端耗时待隔离测量。 [专项调研 §2.1](../research/hindsight-design-review.md#21-retain-到-observation-的时序)
+
+## 46 2026-11-29 Hermes Agent 的 Hindsight 写入范围
+
+- 在 `main / d6f82d8` 用 `git status --short --branch`、`git rev-parse HEAD` 和 `rg` 核对起点，保留第 45 节已有工作区改动。复核 Hermes 官方目录固定的插件 `2.0.0 / 0aca9f80e`、turn 同步和 Hindsight 1.2.1 的追加处理。自动写入默认提交本轮用户输入、助手最终回复和精简工具调用，服务端按会话文档累积。旧服务兼容模式提交当前实例缓冲的多轮。显式工具和压缩检查点有各自的写入入口。 [专项调研 §5.4](../research/hindsight-design-review.md#54-hermes-agent-自动写入的上下文范围)
+- 用 `git diff --check` 和 `python3 -B -` 核对空白、文档锚点及固定源码链接格式。证据来自公开源码的静态核查。Hermes 与部署实例之间的实际请求和中文跨轮抽取效果待隔离验证。
+
+## 47 2026-11-29 Hindsight Retain API 的会话输入
+
+- 在 `main / d6f82d8` 复核 1.2 开发指南、官方聊天指南与 1.2.1 请求模型和追加实现。官方建议一段会话使用一个稳定文档 ID。完整快照可 `replace`，实时增量可 `append`。文本会话数组序列化后放入 `content`，工具调用与结果按来源标注后可作为正文。 [专项调研 §5.5](../research/hindsight-design-review.md#55-hindsight-retain-api-的会话与工具内容)
+- 用 `git diff --check` 和 `python3 -B -` 核对交接与合同锚点、合成 REST 报文中的两层 JSON，并以 1.2.1 的纯函数离线验证追加消息数组的合并。实际 HTTP 写入及中文跨轮抽取效果待隔离验证。
+
+## 48 2026-11-29 Hermes 到 Hindsight 的写入调用链
+
+- 在 `main / d6f82d8` 复核 Hermes 目录插件 2.0.0、Python SDK 1.2.1 和服务路由。`retain` 对应 `POST …/memories`，`append` 是请求 item 的文档更新字段。自动写入与显式工具均经 `aretain_batch`，自动追加会话文档，显式工具通常创建独立文档。 [专项调研 §5.6](../research/hindsight-design-review.md#56-hermes-写入调用链与-http-路由)
+- 用 `python3 -B -` 执行固定源码摘录和传输替身，验证逐轮追加、两轮一批、旧服务覆盖、原文禁存降级和显式工具五条请求路径。复查交接锚点及 `git diff --check`。实际部署和模型抽取仍待隔离验证。
+
+### 48.1 GitHub 文档交付
+
+- 使用 `git fetch origin refs/heads/main:refs/remotes/origin/main` 刷新交付目标 `origin/main`，确认本地基线与远端均为 `d6f82d86e6e0f2e982ff3c227130e9c17e1bc513`，分叉 0/0。交付包括 Hindsight 调研、接入手册、生产部署手册和交接说明。接入手册第 4 节增加写入路由、追加字段和调研入口。 [接入手册 §4](handbooks/hindsight-agent-service-integration.md#4-http调用基线)
+- 提交前执行 `git diff --check`、`git diff --exit-code -- docs/spec-v1 changes src apps` 和 `python3 -B scripts/check_traceability.py`。另用 `python3 -B -` 核对四份文档的 21 处新增仓内链接或锚点和三段 JSON，复跑五条 Hermes 离线请求路径。服务联调、跨轮抽取与容量实测见前述未完项。
