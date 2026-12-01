@@ -1,29 +1,59 @@
 import { createServer } from "node:http";
-import type { IncomingMessage, ServerResponse } from "node:http";
+import type { IncomingMessage, Server, ServerResponse } from "node:http";
 import { once } from "node:events";
 import { randomUUID } from "node:crypto";
 import type { AddressInfo } from "node:net";
 import type { Pool } from "pg";
+import { z } from "zod";
 import { transaction } from "../../../src/db.ts";
 import { createVerifier, currentScope } from "./auth.ts";
 import { connectRecordDatabase, verifyRecordDatabase } from "./db.ts";
-import { invalid, notFound, parseKey, parseOperation, readJson, RecordError } from "./protocol.ts";
+import { createRecordFeedback } from "./feedback.ts";
+import { serviceOrigin } from "./feedback-agent.ts";
+import { invalid, keySchema, notFound, parseKey, parseOperation, readJson, RecordError } from "./protocol.ts";
 import { readOperation, readRecord, submit } from "./records.ts";
 
 const overrideHeaders = ["x-user-id", "x-owner-id", "x-tenant-id", "x-subject-id", "x-about-entity-id", "x-grant-id", "x-authority-kind"];
 const operationsPath = "/v1/record-operations";
+const drinkPath = /^\/v1\/drink-feedback\/([^/]+)$/;
+const feedbackAgent = z.object({
+  origin: z.string().transform(serviceOrigin), tenantId: keySchema, apiKey: z.string().min(7).max(512)
+    .regex(/^[A-Za-z0-9._~-]+$/), id: keySchema, version: z.number().int().positive(),
+}).strict();
+const drinkRequest = z.object({
+  amount: z.string(), occurred_at: z.string(), timezone: z.string(), requested: z.boolean(),
+}).strict();
 
 function json(response: ServerResponse, status: number, body: object) {
   response.writeHead(status, { "content-type": "application/json; charset=utf-8", "cache-control": "no-store" });
   response.end(JSON.stringify(body));
 }
 
-async function handle(database: Pool, verify: ReturnType<typeof createVerifier>, request: IncomingMessage, response: ServerResponse) {
+async function handle(database: Pool, verify: ReturnType<typeof createVerifier>, request: IncomingMessage, response: ServerResponse,
+  feedback: ReturnType<typeof createRecordFeedback> | undefined) {
   const requestId = randomUUID();
   try {
-    const identity = await verify(request.headersDistinct.authorization?.length === 1 ? request.headers.authorization : undefined);
+    const authorization = request.headersDistinct.authorization?.length === 1 ? request.headers.authorization : undefined;
+    const identity = await verify(authorization);
     if (overrideHeaders.some(name => Object.hasOwn(request.headers, name))) throw invalid();
     const url = new URL(request.url ?? "/", "http://localhost");
+    const drink = drinkPath.exec(url.pathname);
+    if (drink && feedback && !url.search) {
+      const key = parseKey(drink[1]);
+      if (request.method === "POST") {
+        const input = drinkRequest.safeParse(await readJson(request));
+        if (!input.success) throw invalid();
+        const { requested, ...fields } = input.data;
+        json(response, 200, await feedback.submit(authorization!, key, { ...fields, kind: "confirmed_drink", unit: "ml" }, requested));
+        return;
+      }
+      if (request.method === "GET") {
+        if (request.headers["transfer-encoding"] || (request.headers["content-length"] && request.headers["content-length"] !== "0")) throw invalid();
+        json(response, 200, await feedback.read(authorization!, key));
+        return;
+      }
+      throw notFound();
+    }
     if (request.method === "POST" && url.pathname === operationsPath && !url.search) {
       if (request.headersDistinct["idempotency-key"]?.length !== 1) throw invalid();
       const key = parseKey(request.headers["idempotency-key"]);
@@ -61,29 +91,40 @@ async function handle(database: Pool, verify: ReturnType<typeof createVerifier>,
 
 if (import.meta.main) {
   let database: Pool | undefined;
+  let server: Server | undefined;
   try {
     database = connectRecordDatabase(process.env.RECORD_DATABASE_URL ?? "");
     const port = Number(process.env.RECORD_PORT ?? 8084);
     if (!Number.isInteger(port) || port < 0 || port > 65535) throw new Error("Invalid RecordService port");
-    const verify = createVerifier(JSON.parse(process.env.RECORD_AUTH_CONFIG ?? ""));
+    const recordAuth: unknown = JSON.parse(process.env.RECORD_AUTH_CONFIG ?? "");
+    const verify = createVerifier(recordAuth);
+    const agent = process.env.RECORD_FEEDBACK_CONFIG === undefined ? undefined
+      : feedbackAgent.parse(JSON.parse(process.env.RECORD_FEEDBACK_CONFIG));
     await verifyRecordDatabase(database);
+    if (agent) await database.query("SELECT 1 FROM record_feedback LIMIT 0");
     const pool = database;
-    const server = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
-      void handle(pool, verify, request, response).catch(() => response.destroy());
+    let feedback: ReturnType<typeof createRecordFeedback> | undefined;
+    const listener = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {
+      void handle(pool, verify, request, response, feedback).catch(() => response.destroy());
     });
-    const ready = once(server, "listening");
-    server.listen(port, "127.0.0.1");
+    server = listener;
+    const ready = once(listener, "listening");
+    listener.listen(port, "127.0.0.1");
     await ready;
-    process.stdout.write(`RecordService listening at http://127.0.0.1:${(server.address() as AddressInfo).port}\n`);
+    const recordOrigin = `http://127.0.0.1:${(listener.address() as AddressInfo).port}`;
+    if (agent) feedback = createRecordFeedback({ database: pool, recordOrigin, recordAuth, agent });
+    process.stdout.write(`RecordService listening at ${recordOrigin}\n`);
     let stopping = false;
     function stop() {
       if (stopping) return;
       stopping = true;
-      server.close(() => { void pool.end().catch(() => { process.exitCode = 1; }); });
+      listener.close(() => { void pool.end().catch(() => { process.exitCode = 1; }); });
     }
     process.once("SIGTERM", stop);
     process.once("SIGINT", stop);
   } catch {
+    server?.closeAllConnections();
+    server?.close();
     await database?.end();
     process.stderr.write("RecordService startup failed. Verify the database, migration, and trusted identity configuration.\n");
     process.exitCode = 1;
