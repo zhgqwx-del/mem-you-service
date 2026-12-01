@@ -8,6 +8,7 @@ import type { TestContext } from "node:test";
 import pg from "pg";
 import type { Pool } from "pg";
 import { connectDatabase, migrateDatabase } from "../../../src/db.ts";
+import type { AgentConfig } from "../src/feedback-agent.ts";
 import { migrateRecordDatabase } from "../src/db.ts";
 import { alice, bob, issuer } from "./issuer.ts";
 
@@ -41,6 +42,7 @@ function start(entry: URL, env: NodeJS.ProcessEnv, match: RegExp) {
   });
   return {
     ready,
+    errors: () => failed,
     async stop() {
       if (child.exitCode !== null || child.signalCode !== null) return;
       child.kill("SIGTERM");
@@ -67,7 +69,7 @@ function quote(name: string) {
   return '"' + name + '"';
 }
 
-export async function environment(t: TestContext) {
+export async function environment(t: TestContext, feedbackAgent?: AgentConfig) {
   const base = fixtureTarget();
   const admin = new pg.Pool({ connectionString: base.toString(), connectionTimeoutMillis: 2_000 });
   const suffix = randomBytes(6).toString("hex");
@@ -126,6 +128,8 @@ export async function environment(t: TestContext) {
     GRANT SELECT ON ALL TABLES IN SCHEMA record_data TO ${ra.name};
     GRANT SELECT ON schema_migrations, accounts, record_streams, record_operations, records, record_receipts TO ${api.name};
     GRANT INSERT ON record_operations, records, record_receipts, record_outbox TO ${api.name};
+    GRANT SELECT, INSERT ON record_feedback TO ${api.name};
+    GRANT UPDATE (operation_id, phase, session_id, turn_id, outcome) ON record_feedback TO ${api.name};
     GRANT UPDATE (last_sequence) ON record_streams TO ${api.name};
     GRANT SELECT ON schema_migrations, record_outbox TO ${worker.name};
     GRANT UPDATE (memory_operation_id, applied_at) ON record_outbox TO ${worker.name}`);
@@ -154,6 +158,7 @@ export async function environment(t: TestContext) {
     }
   }
 
+  const productApi = database(api.url, "record_data");
   const productAudit = database(ra.url, "record_data");
   const memoryAudit = database(ma.url, "memory_data");
   const misplacedRole = new URL(api.url);
@@ -161,9 +166,12 @@ export async function environment(t: TestContext) {
   await assert.rejects(database(misplacedRole.toString(), "memory_data").query("SELECT 1"), { code: "42501" });
   await assert.rejects(productAudit.query("SELECT * FROM pg_catalog.pg_authid"), { code: "42501" });
   await assert.rejects(productAudit.query("UPDATE accounts SET active=false"), { code: "42501" });
-  function startMemory(port: string) {
-    const server = start(new URL("../../../src/main.ts", import.meta.url), {
-      MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", MEMORY_PORT: port,
+  function startMemory(port: string, workerIntervalMs?: number) {
+    const entry = workerIntervalMs === undefined ? "../../../src/main.ts" : "../../../test/contract/server-child.ts";
+    const portSettings = workerIntervalMs === undefined ? { MEMORY_PORT: port }
+      : { MEMORY_FIXTURE_PORT: port, MEMORY_FIXTURE_INTERVAL: String(workerIntervalMs) };
+    const server = start(new URL(entry, import.meta.url), {
+      MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
     }, /Memory D1 listening at (http:\/\/127\.0\.0\.1:\d+)/);
     servers.push(server);
     return server;
@@ -173,6 +181,7 @@ export async function environment(t: TestContext) {
   function startProduct(port: string) {
     const server = start(new URL("../src/main.ts", import.meta.url), {
       RECORD_DATABASE_URL: api.url, RECORD_PORT: port, RECORD_AUTH_CONFIG: JSON.stringify(local.config),
+      ...(feedbackAgent ? { RECORD_FEEDBACK_CONFIG: JSON.stringify(feedbackAgent) } : {}),
     }, /RecordService listening at (http:\/\/127\.0\.0\.1:\d+)/);
     servers.push(server);
     return server;
@@ -195,15 +204,15 @@ export async function environment(t: TestContext) {
   })));
   return {
     issuer: local, tokens: { a: local.token(alice.subject), b: local.token(bob.subject) },
-    memoryTokens, productOwner, productAudit, memoryAudit, record: request(productUrl), memory: request(memoryUrl),
+    memoryTokens, productOwner, productApi, productAudit, memoryAudit, productUrl, record: request(productUrl), memory: request(memoryUrl),
     async restartProduct() {
       await product.stop();
       product = startProduct(new URL(productUrl).port);
       assert.equal(await product.ready, productUrl);
     },
     stopMemory: () => memory.stop(),
-    async restartMemory() {
-      memory = startMemory(new URL(memoryUrl).port);
+    async restartMemory(workerIntervalMs?: number) {
+      memory = startMemory(new URL(memoryUrl).port, workerIntervalMs);
       assert.equal(await memory.ready, memoryUrl);
     },
     async startWorker() {
@@ -216,6 +225,7 @@ export async function environment(t: TestContext) {
       }, /RecordService Outbox ready/);
       servers.push(delivery);
       await delivery.ready;
+      return () => delivery.errors().includes("Outbox delivery is temporarily blocked");
     },
     productSnapshot: () => snapshot(productAudit, ["record_operations","records","record_receipts","record_outbox","record_streams"]),
     memorySnapshot: () => snapshot(memoryAudit, ["sources","inbox","external_streams","operations"]),

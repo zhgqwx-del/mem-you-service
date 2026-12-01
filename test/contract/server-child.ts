@@ -3,13 +3,21 @@ import { startMemoryServer } from "../../src/main.ts";
 
 const database = connectDatabase(process.env.MEMORY_DATABASE_URL!, process.env.MEMORY_DB_SCHEMA!);
 const memory = await startMemoryServer({
-  database, port: 0,
+  database, port: Number(process.env.MEMORY_FIXTURE_PORT ?? "0"),
   workerIntervalMs: Number(process.env.MEMORY_FIXTURE_INTERVAL ?? "15"),
   fault(point) {
     if (point === process.env.MEMORY_FIXTURE_FAULT) process.kill(process.pid, "SIGKILL");
   },
 });
-process.on("message", (message) => {
-  if (message === "stop") void memory.close().then(() => database.end()).then(() => process.disconnect?.());
-});
-process.send?.(memory.url);
+let stopping = false;
+async function stop() {
+  if (stopping) return;
+  stopping = true;
+  await memory.close();
+  await database.end();
+  if (process.connected) process.disconnect?.();
+}
+process.on("message", message => { if (message === "stop") void stop(); });
+process.once("SIGTERM", () => { void stop(); });
+if (process.send) process.send(memory.url);
+else process.stdout.write(`Memory D1 listening at ${memory.url}\n`);
