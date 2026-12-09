@@ -98,7 +98,7 @@ const document = z.object({
 export type SourceDocument = z.infer<typeof document>;
 export type InputSelector = z.infer<typeof selector>;
 
-function decode<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, payload: unknown): T {
+export function decode<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, payload: unknown): T {
   const result = schema.safeParse(payload);
   if (result.success) return result.data;
   if (result.error.issues.some((issue) => issue.code === "unrecognized_keys")) {
@@ -180,17 +180,25 @@ export function parseSource(payload: unknown): SourceDocument {
   return input;
 }
 
+const readAfter = z.object({
+  write_token: z.string().min(1).max(2048).optional(),
+  external_barriers: z.array(z.object({ stream_id: id, through_seq: positive }).strict()).max(8).optional(),
+  required_sources: z.array(sourceRef).max(32).optional(),
+}).strict();
+export type ReadAfter = z.infer<typeof readAfter>;
+
+function validateReadAfter(after: ReadAfter | undefined) {
+  unique((after?.external_barriers ?? []).map(({ stream_id }) => stream_id));
+  unique((after?.required_sources ?? []).map(({ source_id }) => source_id));
+}
+
 const evidence = z.object({
   refs: z.array(z.object({ kind: z.enum(["source", "memory"]), id, version: positive.optional() }).strict()).min(1).max(32),
   projection: z.enum(["structured", "safe_excerpt", "raw"]).default("safe_excerpt"),
   purpose: z.enum(["respond_to_record", "answer_history", "resolve_reference", "assist_correction"]).default("respond_to_record"),
   include_historical_assertions: z.boolean().optional(),
   consumer_context: z.object({ consumer_id: id, session_id: id, turn_id: id }).strict().optional(),
-  read_after: z.object({
-    write_token: z.string().min(1).max(2048).optional(),
-    external_barriers: z.array(z.object({ stream_id: id, through_seq: positive }).strict()).max(8).optional(),
-    required_sources: z.array(sourceRef).max(32).optional(),
-  }).strict().optional(),
+  read_after: readAfter.optional(),
   deadline_ms: z.number().int().min(100).max(3000).default(1800),
 }).strict();
 export type EvidenceRequest = z.infer<typeof evidence>;
@@ -198,8 +206,53 @@ export type EvidenceRequest = z.infer<typeof evidence>;
 export function parseEvidence(payload: unknown): EvidenceRequest {
   const value: EvidenceRequest = decode(evidence, payload);
   unique(value.refs.map((ref) => JSON.stringify([ref.kind, ref.id, ref.version])));
-  unique((value.read_after?.external_barriers ?? []).map(({ stream_id }) => stream_id));
-  unique((value.read_after?.required_sources ?? []).map(({ source_id }) => source_id));
+  validateReadAfter(value.read_after);
   if (value.refs.some((ref) => ref.kind !== "source") || value.include_historical_assertions || value.consumer_context) throw unsupported();
+  return value;
+}
+
+const prepare = z.object({
+  turn_ref: z.object({ session_id: id, turn_id: id }).strict(),
+  preparation_revision: positive.default(1),
+  consumer_id: id.optional(),
+  purpose: z.enum(["respond_to_record", "answer_history", "resolve_reference", "assist_correction"]),
+  about_entity_id: id,
+  current_input: z.object({ text: z.string().min(1).optional(), source_id: id.optional(), source_group_id: id.optional() }).strict(),
+  domains: z.array(id).min(1).max(8).default(["hydration"]),
+  time_basis: z.enum(["recorded_at", "occurred"]).default("occurred"),
+  read_after: readAfter.optional(),
+  token_budget: z.number().int().min(128).max(4000).default(1200),
+  tokenizer_id: z.string().min(1).max(64).optional(),
+  max_items: z.number().int().min(1).max(20).default(8),
+  deadline_ms: z.number().int().min(100).max(3000).default(1800),
+  degrade_policy: z.enum(["allow_safe_partial", "require_planned_channels"]).default("allow_safe_partial"),
+}).strict();
+export type PrepareRequest = z.infer<typeof prepare>;
+
+export function parsePrepare(payload: unknown): PrepareRequest {
+  const value = decode(prepare, payload) as PrepareRequest;
+  const input = value.current_input;
+  if (!input.source_id && !input.text) throw invalid("Context requires a trusted current source or text.");
+  if (input.text && Buffer.byteLength(input.text) > 4_096) throw tooLarge();
+  if (value.tokenizer_id && Buffer.byteLength(value.tokenizer_id) > 64) throw invalid("Tokenizer identifier exceeds 64 bytes.");
+  if (value.purpose !== "respond_to_record" || value.domains.length !== 1 || value.domains[0] !== "hydration"
+    || value.consumer_id || (!input.source_id && !input.source_group_id)) throw unsupported();
+  validateReadAfter(value.read_after);
+  return value;
+}
+
+const validateBundles = z.object({
+  bundle_ids: z.array(id).min(1).max(32),
+  consumer_id: id.optional(),
+  read_after: readAfter.optional(),
+  deadline_ms: z.number().int().min(100).max(3000).default(800),
+}).strict();
+export type ValidateRequest = z.infer<typeof validateBundles>;
+
+export function parseValidate(payload: unknown): ValidateRequest {
+  const value = decode(validateBundles, payload) as ValidateRequest;
+  unique(value.bundle_ids);
+  validateReadAfter(value.read_after);
+  if (value.consumer_id) throw unsupported();
   return value;
 }

@@ -69,7 +69,7 @@ function quote(name: string) {
   return '"' + name + '"';
 }
 
-export async function environment(t: TestContext, feedbackAgent?: AgentConfig) {
+export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: { a: string; b: string }) {
   const base = fixtureTarget();
   const admin = new pg.Pool({ connectionString: base.toString(), connectionTimeoutMillis: 2_000 });
   const suffix = randomBytes(6).toString("hex");
@@ -128,6 +128,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig) {
     GRANT SELECT ON ALL TABLES IN SCHEMA record_data TO ${ra.name};
     GRANT SELECT ON schema_migrations, accounts, record_streams, record_operations, records, record_receipts TO ${api.name};
     GRANT INSERT ON record_operations, records, record_receipts, record_outbox TO ${api.name};
+    GRANT SELECT (record_id,tenant_id,owner_id,document) ON record_outbox TO ${api.name};
     GRANT SELECT, INSERT ON record_feedback TO ${api.name};
     GRANT UPDATE (operation_id, phase, session_id, turn_id, outcome) ON record_feedback TO ${api.name};
     GRANT UPDATE (last_sequence) ON record_streams TO ${api.name};
@@ -141,6 +142,10 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig) {
   const local = issuer();
   const memoryTokens = Object.fromEntries(["importA", "importB", "readA", "readB", "model"]
     .map(name => [name, randomBytes(24).toString("hex")])) as Record<"importA" | "importB" | "readA" | "readB" | "model", string>;
+  if (historyReaders) {
+    memoryTokens.readA = historyReaders.a;
+    memoryTokens.readB = historyReaders.b;
+  }
   for (const [account, importer, reader] of [[alice, memoryTokens.importA, memoryTokens.readA], [bob, memoryTokens.importB, memoryTokens.readB]] as const) {
     await productOwner.query(`INSERT INTO accounts (identity_issuer,identity_subject,tenant_id,owner_id,self_subject_id)
       VALUES ($1,$2,$3,$4,$5)`, [local.config.issuer, account.subject, account.tenant_id, account.owner_id, account.self_subject_id]);
@@ -149,7 +154,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig) {
     await memoryOwner.query(`INSERT INTO external_streams (tenant_id,owner_id,stream_id,system_id,applied_through_seq,highest_received_seq)
       VALUES ($1,$2,$3,'diandi-record-service',10,10)`, [account.tenant_id, account.owner_id, account.stream]);
     const grants = [[importer, "trusted_importer", ["source.write","operation.read"]],
-      [reader, "trusted_adapter", ["operation.read","evidence.read"]]] as const;
+      [reader, "trusted_adapter", ["operation.read","evidence.read", ...(historyReaders ? ["context.read"] : [])]]] as const;
     for (const [token, caller, actions] of account === alice ? [...grants, [memoryTokens.model, "model_tool", ["source.write"]] as const] : grants) {
       const hash = createHash("sha256").update(token).digest("hex");
       await memoryOwner.query(`INSERT INTO grants (token_hash,tenant_id,owner_id,grant_id,agent_id,caller_type,policy_epoch,actions,entities,domains,streams)
@@ -204,7 +209,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig) {
   })));
   return {
     issuer: local, tokens: { a: local.token(alice.subject), b: local.token(bob.subject) },
-    memoryTokens, productOwner, productApi, productAudit, memoryAudit, productUrl, record: request(productUrl), memory: request(memoryUrl),
+    memoryTokens, productOwner, productApi, productAudit, memoryAudit, productUrl, memoryUrl, record: request(productUrl), memory: request(memoryUrl),
     async restartProduct() {
       await product.stop();
       product = startProduct(new URL(productUrl).port);

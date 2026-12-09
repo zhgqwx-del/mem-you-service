@@ -2,25 +2,29 @@ import { randomUUID } from "node:crypto";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { setTimeout as delay } from "node:timers/promises";
 import type { Pool } from "pg";
-import { authorize, credential } from "./auth.ts";
+import { authorize, credential, type Scope } from "./auth.ts";
+import { prepareContext, validateContext } from "./context.ts";
 import { transaction } from "./db.ts";
 import { readEvidence } from "./evidence.ts";
 import { receiveExternal } from "./import.ts";
-import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parseSource, tooLarge, unsupported } from "./protocol.ts";
+import { rememberHydration, reviseHydration } from "./memories.ts";
+import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parsePrepare, parseSource, parseValidate, tooLarge, unsupported } from "./protocol.ts";
 import { observeOperation, writeSync, type Fault } from "./sources.ts";
 
 const disabledPosts = new Set([
-  "/v1/context:prepare", "/v1/memories:remember", "/v1/forget", "/v1/bundles:validate",
+  "/v1/forget",
   "/v1/search", "/v1/facts:query", "/v1/access:apply", "/v1/history:run", "/v1/consumers:register",
 ]);
-const disabledOperation = /^\/v1\/(memories\/[^/]+:revise|history-runs\/[^/]+:cancel|consumers\/[^/]+:(ack|reset|heartbeat))$/;
+const disabledOperation = /^\/v1\/(history-runs\/[^/]+:cancel|consumers\/[^/]+:(ack|reset|heartbeat))$/;
 const capabilities = {
   memory_api_versions: ["v1"],
   mcp: { transports: [], endpoint: null, protocol_revisions: [], stdio_bridge_supported: false },
-  features: ["source_mirror", "evidence_batch_get"],
+  features: ["source_mirror", "evidence_batch_get", "context_prepare", "bundle_validate", "remember", "revise"],
   history: { supported_modes: [], repair_kinds: [], automatic_discovery: false, context_repair: false,
     pre_registration_bootstrap: false, mutable_origins: false },
-  limits: { source_content_bytes: 16384, batch_items: 32, batch_body_bytes: 262144 },
+  limits: { source_content_bytes: 16384, batch_items: 32, batch_body_bytes: 262144,
+    context_default_deadline_ms: 1800, context_max_deadline_ms: 3000, context_default_token_budget: 1200,
+    context_max_token_budget: 4000, context_default_max_items: 8, context_max_items: 20, bundle_ttl_seconds: 300 },
   tokenizers: [], consumer_profiles: [],
 };
 
@@ -50,6 +54,16 @@ function emptyBody(request: IncomingMessage) {
 
 function emptyQuery(url: URL) {
   if (url.searchParams.size > 0) throw new ApiError(400, "UNKNOWN_FIELD", "This endpoint does not accept query parameters.");
+}
+
+function contextScope(request: IncomingMessage): Scope | undefined {
+  const tenant = request.headers["x-diandi-expected-tenant"];
+  const owner = request.headers["x-diandi-expected-owner"];
+  if (tenant === undefined && owner === undefined) return undefined;
+  const parsedTenant = id.safeParse(tenant);
+  const parsedOwner = id.safeParse(owner);
+  if (!parsedTenant.success || !parsedOwner.success) throw invalid("Provide both configured context scope identifiers.");
+  return { tenant_id: parsedTenant.data, owner_id: parsedOwner.data };
 }
 
 function getPoll(url: URL) {
@@ -91,6 +105,33 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       emptyQuery(url);
       const payload = parseEvidence(await jsonBody(request, 262_144));
       json(response, 200, requestId, await readEvidence(database, auth, payload));
+      return;
+    }
+    if (request.method === "POST" && path === "/v1/context:prepare") {
+      emptyQuery(url);
+      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
+      const input = parsePrepare(await jsonBody(request, 16_384));
+      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request)));
+      return;
+    }
+    if (request.method === "POST" && path === "/v1/bundles:validate") {
+      emptyQuery(url);
+      json(response, 200, requestId, await validateContext(database, auth, parseValidate(await jsonBody(request, 16_384)), contextScope(request)));
+      return;
+    }
+    if (request.method === "POST" && path === "/v1/memories:remember") {
+      emptyQuery(url);
+      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
+      json(response, 200, requestId, await rememberHydration(database, auth, key, await jsonBody(request, 16_384)));
+      return;
+    }
+    const revision = /^\/v1\/memories\/([^/]+):revise$/.exec(path);
+    if (request.method === "POST" && revision) {
+      emptyQuery(url);
+      const memoryId = id.safeParse(revision[1]);
+      if (!memoryId.success) throw invalid("Invalid memory identifier.");
+      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
+      json(response, 200, requestId, await reviseHydration(database, auth, key, memoryId.data, await jsonBody(request, 16_384)));
       return;
     }
     const target = /^\/v1\/operations\/([^/]+)$/.exec(path);

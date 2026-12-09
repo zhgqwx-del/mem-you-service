@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { authorize, authorizeStored, lockOwner, scopeValues, type Credential, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, fingerprint, missing, unsupported, type SourceDocument } from "./protocol.ts";
+import { ApiError, fingerprint, missing, type SourceDocument } from "./protocol.ts";
 import {
   appliedReceipt, bindRetry, checkExternalLinks, head, insertOperation, lookupRetry, operation,
   saveExternalLinks, verifySourceGrant, visibleReceipt, writeRevision, type Fault, type Receipt,
@@ -87,7 +87,6 @@ export async function receiveExternal(
         await quarantine(client, stream, event, "IMPORT_EVENT_CONFLICT", requestHash);
         return eventConflict();
       }
-      if (binding.external_version !== external.external_version) throw unsupported();
     }
     await checkExternalLinks(client, grant, input);
 
@@ -123,25 +122,41 @@ async function applySource(client: PoolClient, stream: Stream, entry: Inbox): Pr
   const binding = await boundRecord(client, stream, external);
   if (binding) {
     if (binding.stream_id !== stream.stream_id || binding.source_id !== input.source_id) throw eventConflict();
-    if (binding.external_version !== external.external_version) throw unsupported();
-    if (binding.snapshot_hash !== snapshotHash(input)) throw eventConflict();
-    const prior = (await client.query<{ generation: string }>(
-      `SELECT o.result->>'visibility_generation' AS generation FROM source_revisions r
-        JOIN operations o ON o.operation_id=r.operation_id
-        WHERE r.tenant_id=$1 AND r.owner_id=$2 AND r.source_id=$3 AND r.version=$4`,
-      [...scopeValues(stream), binding.source_id, binding.source_version],
-    )).rows[0];
-    if (!prior) throw new Error("The imported source version lost its operation receipt");
-    return appliedReceipt(client, entry.operation_id, binding.source_id, Number(binding.source_version), true, Number(prior.generation));
+    if (binding.external_version === external.external_version) {
+      if (binding.snapshot_hash !== snapshotHash(input)) throw eventConflict();
+      const prior = (await client.query<{ generation: string }>(
+        `SELECT o.result->>'visibility_generation' AS generation FROM source_revisions r
+          JOIN operations o ON o.operation_id=r.operation_id
+          WHERE r.tenant_id=$1 AND r.owner_id=$2 AND r.source_id=$3 AND r.version=$4`,
+        [...scopeValues(stream), binding.source_id, binding.source_version],
+      )).rows[0];
+      if (!prior) throw new Error("The imported source version lost its operation receipt");
+      return appliedReceipt(client, entry.operation_id, binding.source_id, Number(binding.source_version), true, Number(prior.generation));
+    }
   }
-  if (await head(client, stream, input.source_id)) throw eventConflict();
-  const result = await appliedReceipt(client, entry.operation_id, input.source_id, 1, true);
-  await writeRevision(client, stream, input, 1, entry.request_hash, entry.operation_id);
+  const current = await head(client, stream, input.source_id);
+  if (binding) {
+    if (!current || current.head_version !== binding.source_version || current.kind !== "external_record"
+      || current.group_id !== input.source_group_id || current.entity_id !== input.about_entity_id) throw eventConflict();
+    const reusedVersion = (await client.query(`SELECT 1 FROM source_revisions
+      WHERE (tenant_id,owner_id,source_id)=($1,$2,$3) AND document#>>'{external_record_ref,external_version}'=$4`,
+    [...scopeValues(stream), input.source_id, external.external_version])).rowCount;
+    if (reusedVersion) throw eventConflict();
+  } else if (current) {
+    throw eventConflict();
+  }
+  await checkExternalLinks(client, stream, input);
+  const version = current ? Number(current.head_version) + 1 : 1;
+  const result = await appliedReceipt(client, entry.operation_id, input.source_id, version, true);
+  await writeRevision(client, stream, input, version, entry.request_hash, entry.operation_id);
   await client.query(`INSERT INTO external_bindings
     (tenant_id,owner_id,system_id,record_id,stream_id,external_version,snapshot_hash,source_id,source_version)
-    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,1)`, [...scopeValues(stream), external.system_id, external.record_id,
-    stream.stream_id, external.external_version, snapshotHash(input), input.source_id]);
-  await saveExternalLinks(client, stream, input, 1);
+    VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
+    ON CONFLICT (tenant_id,owner_id,system_id,record_id) DO UPDATE SET
+      external_version=EXCLUDED.external_version,snapshot_hash=EXCLUDED.snapshot_hash,source_version=EXCLUDED.source_version`,
+  [...scopeValues(stream), external.system_id, external.record_id,
+    stream.stream_id, external.external_version, snapshotHash(input), input.source_id, version]);
+  await saveExternalLinks(client, stream, input, version);
   return result;
 }
 

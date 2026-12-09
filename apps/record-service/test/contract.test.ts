@@ -1,9 +1,81 @@
 import assert from "node:assert/strict";
+import { createHmac, randomBytes } from "node:crypto";
 import { test } from "node:test";
+import { createRecordFeedback } from "../src/feedback.ts";
+import type { Transport } from "../src/feedback-agent.ts";
 import { environment, eventually } from "./fixture.ts";
 import { alice, bob, drink } from "./issuer.ts";
 
 const pending = { kind: "pending_input", raw_input: "喝了水" };
+
+test("AC-RECORD-901 protects the history handoff and rechecks the original feedback on read", async (t) => {
+  const env = await environment(t);
+  const signingKey = randomBytes(32).toString("hex");
+  const sessionId = "hydration-session";
+  const turnId = "hydration-turn";
+  const itemId = "hydration-item";
+  const text = "结合此前记录的饮水反馈。";
+  const authorization = "Bearer " + env.tokens.a;
+  const key = "authorized-history";
+  const signedRequests: { key: string; metadata: Record<string, unknown> }[] = [];
+  let visible = true;
+  let itemReads = 0;
+  const transport: Transport = async request => {
+    const path = new URL(request.url).pathname;
+    if (!path.startsWith("/v1/sessions")) return fetch(request);
+    assert.equal(request.headers.get("x-user-id"), alice.owner_id);
+    if (path === "/v1/sessions" && request.method === "POST") {
+      return Response.json({ id: sessionId, tenantId: alice.tenant_id, userId: alice.owner_id }, { status: 201 });
+    }
+    if (path.endsWith("/turns") && request.method === "POST") {
+      const body = await request.json() as { metadata: Record<string, unknown> };
+      const sentKey = request.headers.get("idempotency-key");
+      assert.ok(sentKey);
+      signedRequests.push({ key: sentKey, metadata: body.metadata });
+      return Response.json({ turn: { id: turnId, sessionId, metadata: body.metadata, status: "inProgress" } }, { status: 202 });
+    }
+    if (path.endsWith(`/turns/${turnId}`)) {
+      const sent = signedRequests[0];
+      assert.ok(sent);
+      return Response.json({ id: turnId, sessionId, metadata: sent.metadata,
+        status: visible ? "completed" : "failed", stopReason: visible ? "end_turn" : "error" });
+    }
+    assert.equal(path, `/v1/sessions/${sessionId}/items`);
+    itemReads++;
+    return Response.json({ data: [{ id: itemId, sessionId, turnId, type: "agentMessage",
+      status: "completed", phase: "finalAnswer", text }] });
+  };
+  const open = (historySigningKey?: string) => createRecordFeedback({
+    database: env.productApi, recordOrigin: env.productUrl, recordAuth: env.issuer.config, transport,
+    agent: { origin: env.productUrl, tenantId: alice.tenant_id, apiKey: "local-fixture-key", id: "ac08-agent", version: 1,
+      ...(historySigningKey ? { historySigningKey } : {}) },
+  });
+
+  const feedback = open(signingKey);
+  const skipped = await feedback.submit(authorization, "history-not-requested", drink);
+  assert.deepEqual(skipped.feedback, { status: "skipped" });
+  const requestsAfterSkip = signedRequests.length;
+  assert.equal(requestsAfterSkip, 0);
+  const result = await feedback.submit(authorization, key, drink, true);
+  assert.deepEqual(result.feedback, { status: "completed", sessionId, turnId, itemId, text });
+  assert.equal(signedRequests.length, 1);
+  const signed = signedRequests[0]!;
+  const { rows } = await env.productAudit.query("SELECT document FROM record_outbox WHERE record_id=$1", [result.receipt.record_id]);
+  const { source_id: sourceId, source_group_id: sourceGroupId } = rows[0]!.document;
+  const entityId = alice.self_subject_id;
+  const signature = createHmac("sha256", Buffer.from(signingKey, "hex"))
+    .update(JSON.stringify([alice.tenant_id, alice.owner_id, sessionId, signed.key, entityId, sourceId, sourceGroupId]))
+    .digest("hex");
+  assert.deepEqual(signed.metadata, { diandiFeedbackKey: signed.key, diandiHistory: { entityId, sourceId, sourceGroupId, signature } });
+  assert.deepEqual((await env.productAudit.query("SELECT outcome FROM record_feedback WHERE client_operation_id=$1", [key])).rows,
+    [{ outcome: { status: "history_reference", itemId } }]);
+  assert.deepEqual(await open().read(authorization, key), result);
+  assert.equal(itemReads, 2);
+  visible = false;
+  assert.deepEqual((await open().read(authorization, key)).feedback, { status: "failed", sessionId, turnId });
+  assert.equal(itemReads, 2);
+  assert.deepEqual((await feedback.read(authorization, key)).receipt, result.receipt);
+});
 
 test("AC-RECORD-801 HTTP uses the live signed identity and current account mapping", async (t) => {
   const env = await environment(t);

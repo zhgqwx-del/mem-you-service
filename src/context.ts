@@ -1,0 +1,246 @@
+import { randomUUID } from "node:crypto";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Pool, PoolClient } from "pg";
+import { authorize, checkScope, lockOwner, scopeValues, type Credential, type Grant, type Scope } from "./auth.ts";
+import { transaction } from "./db.ts";
+import { readReady } from "./evidence.ts";
+import { ApiError, fingerprint, hash, missing, type PrepareRequest, type ValidateRequest } from "./protocol.ts";
+import type { StoredSource } from "./sources.ts";
+
+const ttlMs = 5 * 60 * 1_000;
+const purpose = "respond_to_record";
+const domains = ["hydration"];
+
+type Source = {
+  source_id: string;
+  head_version: string;
+  generation: number;
+  document: StoredSource;
+};
+type Dependency = { kind: "source"; id: string; version: number };
+type Snapshot = {
+  policy_epoch: number;
+  visibility_generation: number;
+  dependencies: Dependency[];
+  external_barriers_satisfied: NonNullable<NonNullable<PrepareRequest["read_after"]>["external_barriers"]>;
+};
+type Metadata = {
+  time_basis: PrepareRequest["time_basis"];
+  snapshot_at: string;
+  requested_tokens: number;
+  truncated: boolean;
+};
+type Bundle = {
+  bundle_id: string;
+  entity_id: string;
+  request_hash: string;
+  bundle_hash: string;
+  snapshot: Snapshot;
+  metadata: Metadata;
+  expires_at: Date;
+};
+
+type Selection = {
+  entityId: string;
+  timeBasis?: PrepareRequest["time_basis"];
+  exclude?: PrepareRequest["current_input"];
+  ids?: string[];
+  limit: number;
+};
+
+async function sources(client: PoolClient, grant: Grant, selection: Selection): Promise<Source[]> {
+  if (selection.ids?.length === 0) return [];
+  const { rows } = await client.query<Source>(
+    `SELECT s.source_id,s.head_version,r.document,(o.result->>'visibility_generation')::double precision AS generation
+       FROM sources s
+       JOIN source_revisions r ON (r.tenant_id,r.owner_id,r.source_id,r.version)=(s.tenant_id,s.owner_id,s.source_id,s.head_version)
+       JOIN external_bindings b ON (b.tenant_id,b.owner_id,b.source_id,b.source_version)=(s.tenant_id,s.owner_id,s.source_id,s.head_version)
+       JOIN external_streams e ON (e.tenant_id,e.owner_id,e.stream_id)=(b.tenant_id,b.owner_id,b.stream_id)
+       JOIN operations o ON o.operation_id=r.operation_id
+       WHERE (s.tenant_id,s.owner_id)=($1,$2) AND s.entity_id=$3
+         AND s.kind='external_record' AND s.domains=ARRAY['hydration']::text[] AND b.stream_id=ANY($4::text[])
+         AND r.document->>'lifecycle'='active' AND r.document->>'authority_kind'='external_committed'
+         AND r.document#>>'{content,structured,schema_id}'='hydration.beverage'
+         AND r.document#>>'{content,structured,data,beverage_kind}'='water'
+         AND e.health<>'quarantined'
+         AND ($5::text IS NULL OR s.source_id<>$5) AND ($6::text IS NULL OR s.group_id<>$6)
+         AND ($7::text[] IS NULL OR s.source_id=ANY($7))
+         AND ($8::text <> 'occurred' OR r.document#>>'{occurred,occurred_from}' IS NOT NULL)
+       ORDER BY CASE WHEN $8='occurred' THEN
+           CASE WHEN r.document#>>'{occurred,time_precision}'='day' THEN
+             (r.document#>>'{occurred,occurred_from}')::date::timestamp AT TIME ZONE (r.document#>>'{occurred,timezone}')
+           ELSE (r.document#>>'{occurred,occurred_from}')::timestamptz END
+         ELSE (r.document->>'recorded_at')::timestamptz END DESC, s.source_id
+       LIMIT $9`,
+    [...scopeValues(grant), selection.entityId, grant.streams, selection.exclude?.source_id ?? null,
+      selection.exclude?.source_group_id ?? null, selection.ids ?? null, selection.timeBasis ?? "recorded_at", selection.limit],
+  );
+  return rows;
+}
+
+function bundleBody(visible: Source[], truncated: boolean) {
+  const items = visible.map(source => ({
+    authority_kind: "external_committed",
+    content: { structured: source.document.content!.structured! },
+    source_refs: [{ source_id: source.source_id, source_version: Number(source.head_version) }],
+    selection_reason: "recent",
+    usage: "historical_context_only",
+    ...(source.document.occurred ? { occurred: source.document.occurred } : {}),
+    recorded_at: source.document.recorded_at,
+    ...(source.document.recorded_at_basis ? { recorded_at_basis: source.document.recorded_at_basis } : {}),
+  }));
+  const gaps = truncated ? [{ code: "history_budget_limited" }] : [];
+  const canonical_injection = JSON.stringify({ purpose, items, gaps });
+  return { purpose, items, gaps, canonical_injection };
+}
+
+async function contextGrant(client: PoolClient, auth: Credential, expectedScope: Scope | undefined, lock = false): Promise<Grant> {
+  const grant = await authorize(client, auth, "context.read", lock);
+  if (grant.caller_type !== "trusted_adapter") {
+    throw new ApiError(403, "ACTION_NOT_ALLOWED", "Only a trusted adapter can prepare or validate context.");
+  }
+  if (expectedScope && (grant.tenant_id !== expectedScope.tenant_id || grant.owner_id !== expectedScope.owner_id)) throw missing();
+  return grant;
+}
+
+function expired(bundle: Bundle): boolean {
+  return bundle.expires_at.getTime() <= Date.now();
+}
+
+async function currentSources(client: PoolClient, grant: Grant, bundle: Bundle): Promise<Source[] | undefined> {
+  if (bundle.snapshot.policy_epoch !== Number(grant.policy_epoch)
+    || !grant.entities.includes(bundle.entity_id) || !grant.domains.includes("hydration")) return undefined;
+  const refs = bundle.snapshot.dependencies;
+  const visible = await sources(client, grant, { entityId: bundle.entity_id, ids: refs.map(ref => ref.id), limit: refs.length });
+  const byId = new Map(visible.map(source => [source.source_id, source]));
+  const ordered: Source[] = [];
+  for (const ref of refs) {
+    const source = byId.get(ref.id);
+    if (!source || Number(source.head_version) !== ref.version) return undefined;
+    ordered.push(source);
+  }
+  return ordered;
+}
+
+function bundleResponse(bundle: Bundle, visible: Source[]) {
+  const body = bundleBody(visible, bundle.metadata.truncated);
+  if (`sha256:${hash(body.canonical_injection)}` !== bundle.bundle_hash) throw invalidated();
+  return {
+    ...body,
+    bundle_id: bundle.bundle_id,
+    bundle_kind: "context",
+    bundle_hash: bundle.bundle_hash,
+    result_status: visible.length ? "ready" : "empty",
+    expires_at: bundle.expires_at.toISOString(),
+    snapshot: bundle.snapshot,
+    freshness: { read_after_satisfied: true, channels: { recent: "current" } },
+    budget: { requested_tokens: bundle.metadata.requested_tokens,
+      used_tokens: Buffer.byteLength(body.canonical_injection), budget_accounting: "estimate", truncated: bundle.metadata.truncated },
+    next_actions: [],
+    coverage: { time_basis: bundle.metadata.time_basis, snapshot_at: bundle.metadata.snapshot_at, resolved_time_range: null },
+  };
+}
+
+const invalidated = () => new ApiError(409, "BUNDLE_INVALIDATED", "The prepared evidence is no longer current.");
+const bundleExpired = () => new ApiError(410, "BUNDLE_EXPIRED", "The prepared evidence has expired.");
+const freshnessTimeout = () => new ApiError(504, "FRESHNESS_TIMEOUT", "The requested history was not verified before the deadline.", true);
+
+async function withFreshness<T>(database: Pool, deadlineMs: number, readOnly: boolean,
+  attempt: (client: PoolClient) => Promise<T | undefined>): Promise<T> {
+  const deadline = performance.now() + deadlineMs;
+  do {
+    const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
+    const result = await transaction(database, async client => {
+      await client.query("SELECT set_config('statement_timeout',$1,true)", [`${remaining}ms`]);
+      const value = await attempt(client);
+      if (value !== undefined && performance.now() >= deadline) throw freshnessTimeout();
+      return value;
+    }, readOnly).catch(error => {
+      if (error?.code === "57014") throw freshnessTimeout();
+      throw error;
+    });
+    if (result !== undefined) return result;
+    const wait = Math.min(20, deadline - performance.now());
+    if (wait > 0) await delay(wait);
+  } while (performance.now() < deadline);
+  throw freshnessTimeout();
+}
+
+export function prepareContext(database: Pool, auth: Credential, key: string, request: PrepareRequest, expectedScope?: Scope) {
+  return withFreshness(database, request.deadline_ms, false, async client => {
+    const grant = await contextGrant(client, auth, expectedScope, true);
+    checkScope(grant, { entity_id: request.about_entity_id, domains });
+    await lockOwner(client, grant);
+    if (!(await readReady(client, grant, request.read_after))) return undefined;
+
+    const scope = [...scopeValues(grant), grant.grant_id];
+    const requestHash = fingerprint(request);
+    const prior = (await client.query<Bundle>(`SELECT * FROM context_bundles
+      WHERE (tenant_id,owner_id,grant_id,request_key)=($1,$2,$3,$4)`, [...scope, key])).rows[0];
+    if (prior) {
+      if (prior.request_hash !== requestHash) throw new ApiError(409, "IDEMPOTENCY_PAYLOAD_MISMATCH", "The preparation key is already bound.");
+      if (expired(prior)) throw bundleExpired();
+      const visible = await currentSources(client, grant, prior);
+      if (!visible) throw invalidated();
+      return bundleResponse(prior, visible);
+    }
+
+    const turn = [request.turn_ref.session_id, request.turn_ref.turn_id, request.preparation_revision];
+    const bound = (await client.query(`SELECT 1 FROM context_bundles
+      WHERE (tenant_id,owner_id,grant_id,session_id,turn_id,preparation_revision)=($1,$2,$3,$4,$5,$6)`, [...scope, ...turn])).rowCount;
+    if (bound) throw new ApiError(409, "PREPARATION_REVISION_CONFLICT", "The turn preparation revision is already bound.");
+
+    const candidates = await sources(client, grant, { entityId: request.about_entity_id,
+      timeBasis: request.time_basis, exclude: request.current_input, limit: request.max_items + 1 });
+    const visible = candidates.slice(0, request.max_items);
+    let truncated = visible.length < candidates.length;
+    let body = bundleBody(visible, truncated);
+    while (visible.length > 1 && Buffer.byteLength(body.canonical_injection) > request.token_budget) {
+      visible.pop();
+      truncated = true;
+      body = bundleBody(visible, truncated);
+    }
+    if (Buffer.byteLength(body.canonical_injection) > request.token_budget) {
+      throw new ApiError(422, "TOKEN_BUDGET_TOO_SMALL", "The minimum context cannot fit the requested budget.", false, { limit_kind: "token_budget" });
+    }
+    const now = new Date();
+    const bundle: Bundle = {
+      bundle_id: randomUUID(), entity_id: request.about_entity_id, request_hash: requestHash,
+      bundle_hash: `sha256:${hash(body.canonical_injection)}`, expires_at: new Date(now.getTime() + ttlMs),
+      metadata: { time_basis: request.time_basis, snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated },
+      snapshot: {
+        policy_epoch: Number(grant.policy_epoch),
+        visibility_generation: Math.max(0, ...visible.map(source => source.generation)),
+        dependencies: visible.map(source => ({ kind: "source", id: source.source_id, version: Number(source.head_version) })),
+        external_barriers_satisfied: request.read_after?.external_barriers ?? [],
+      },
+    };
+    await client.query(`INSERT INTO context_bundles
+        (bundle_id,tenant_id,owner_id,grant_id,entity_id,session_id,turn_id,preparation_revision,request_key,request_hash,bundle_hash,snapshot,metadata,expires_at)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
+    [bundle.bundle_id, ...scope, bundle.entity_id, ...turn, key, requestHash, bundle.bundle_hash, bundle.snapshot, bundle.metadata, bundle.expires_at]);
+    return bundleResponse(bundle, visible);
+  });
+}
+
+export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope) {
+  return withFreshness(database, request.deadline_ms, true, async client => {
+    const grant = await contextGrant(client, auth, expectedScope);
+    if (!(await readReady(client, grant, request.read_after))) return undefined;
+    const { rows } = await client.query<Bundle>(`SELECT * FROM context_bundles
+      WHERE (tenant_id,owner_id,grant_id)=($1,$2,$3) AND bundle_id=ANY($4::text[])`,
+    [...scopeValues(grant), grant.grant_id, request.bundle_ids]);
+    const indexed = new Map(rows.map(bundle => [bundle.bundle_id, bundle]));
+    const results: Array<Record<string, unknown>> = [];
+    for (const bundle_id of request.bundle_ids) {
+      const bundle = indexed.get(bundle_id);
+      if (!bundle) results.push({ bundle_id, status: "unavailable" });
+      else if (expired(bundle)) results.push({ bundle_id, status: "expired", replacement_action: "prepare_new_bundle" });
+      else if (!(await currentSources(client, grant, bundle))) results.push({ bundle_id, status: "invalidated",
+        reason_codes: ["dependency_changed"], requires_context_reset: true, replacement_action: "prepare_new_bundle" });
+      else results.push({ bundle_id, status: "valid", expires_at: bundle.expires_at.toISOString(),
+        visibility_generation: bundle.snapshot.visibility_generation });
+    }
+    return { results, checked_at: new Date().toISOString(), policy_epoch: Number(grant.policy_epoch) };
+  });
+}

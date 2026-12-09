@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Pool, PoolClient } from "pg";
 import { authorize, canSee, scopeValues, type Credential, type Descriptor, type Grant } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, missing, type EvidenceRequest } from "./protocol.ts";
+import { ApiError, missing, type EvidenceRequest, type ReadAfter } from "./protocol.ts";
 import type { StoredSource } from "./sources.ts";
 
 type Current = Descriptor & { head_version: string; document: StoredSource };
@@ -18,8 +18,7 @@ async function visibleSource(client: PoolClient, grant: Grant, sourceId: string)
   return row && canSee(grant, row) ? row : undefined;
 }
 
-async function ready(client: PoolClient, grant: Grant, request: EvidenceRequest): Promise<boolean> {
-  const after = request.read_after;
+export async function readReady(client: PoolClient, grant: Grant, after: ReadAfter | undefined): Promise<boolean> {
   if (!after) return true;
   if (after.write_token) {
     const receipt = (await client.query<Descriptor & { expired: boolean; grant_id: string }>(
@@ -88,7 +87,7 @@ export async function readEvidence(database: Pool, auth: Credential, request: Ev
   do {
     const result = await transaction(database, async (client) => {
       const grant = await authorize(client, auth, "evidence.read");
-      if (!(await ready(client, grant, request))) return undefined;
+      if (!(await readReady(client, grant, request.read_after))) return undefined;
       return project(client, grant, request);
     }, true);
     if (result) return result;

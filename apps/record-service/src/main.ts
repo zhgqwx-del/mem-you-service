@@ -9,7 +9,7 @@ import { transaction } from "../../../src/db.ts";
 import { createVerifier, currentScope } from "./auth.ts";
 import { connectRecordDatabase, verifyRecordDatabase } from "./db.ts";
 import { createRecordFeedback } from "./feedback.ts";
-import { serviceOrigin } from "./feedback-agent.ts";
+import { historySigningKeySchema, serviceOrigin } from "./feedback-agent.ts";
 import { invalid, keySchema, notFound, parseKey, parseOperation, readJson, RecordError } from "./protocol.ts";
 import { readOperation, readRecord, submit } from "./records.ts";
 
@@ -19,6 +19,7 @@ const drinkPath = /^\/v1\/drink-feedback\/([^/]+)$/;
 const feedbackAgent = z.object({
   origin: z.string().transform(serviceOrigin), tenantId: keySchema, apiKey: z.string().min(7).max(512)
     .regex(/^[A-Za-z0-9._~-]+$/), id: keySchema, version: z.number().int().positive(),
+  historySigningKey: historySigningKeySchema.optional(),
 }).strict();
 const drinkRequest = z.object({
   amount: z.string(), occurred_at: z.string(), timezone: z.string(), requested: z.boolean(),
@@ -100,8 +101,12 @@ if (import.meta.main) {
     const verify = createVerifier(recordAuth);
     const agent = process.env.RECORD_FEEDBACK_CONFIG === undefined ? undefined
       : feedbackAgent.parse(JSON.parse(process.env.RECORD_FEEDBACK_CONFIG));
+    if (agent?.historySigningKey && process.env.NODE_ENV === "production") {
+      throw new Error("Hydration history is only available for local development");
+    }
     await verifyRecordDatabase(database);
     if (agent) await database.query("SELECT 1 FROM record_feedback LIMIT 0");
+    if (agent?.historySigningKey) await database.query("SELECT record_id,tenant_id,owner_id,document FROM record_outbox LIMIT 0");
     const pool = database;
     let feedback: ReturnType<typeof createRecordFeedback> | undefined;
     const listener = createServer({ requestTimeout: 10_000, headersTimeout: 5_000 }, (request, response) => {

@@ -52,12 +52,12 @@ export function source(id = "input-1", group = "group-1", amount = "300") {
 
 async function seed(database: ReturnType<typeof connectDatabase>) {
   const credentials = [
-    { token: adapter, caller: "trusted_adapter", actions: ["source.write", "operation.read", "evidence.read"] },
+    { token: adapter, caller: "trusted_adapter", actions: ["source.write", "operation.read", "evidence.read", "memory.write", "memory.revise"] },
     { token: secondAdapter, caller: "trusted_adapter", actions: ["source.write", "operation.read", "evidence.read"] },
     { token: importer, caller: "trusted_importer", actions: ["source.write", "operation.read"], importStream: true },
-    { token: reader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "service.discover"], importStream: true },
-    { token: otherReader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read"], other: true },
-    { token: narrow, caller: "trusted_adapter", actions: ["operation.read", "evidence.read"], domain: "food" },
+    { token: reader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "context.read", "service.discover"], importStream: true },
+    { token: otherReader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "context.read", "memory.revise"], other: true },
+    { token: narrow, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "context.read"], domain: "food" },
     { token: model, caller: "model_tool", actions: ["source.write"] },
     { token: revoked, caller: "trusted_adapter", actions: ["source.write"], revoked: true },
   ];
@@ -152,8 +152,9 @@ export async function environment(t: TestContext) {
     };
     servers.push({ stop });
     const origin = await ready;
-    async function request(route: string, options: { token?: string | null; key?: string; body?: unknown; epoch?: string; raw?: string } = {}) {
-      const headers: Record<string, string> = {};
+    async function request(route: string, options: { token?: string | null; key?: string; body?: unknown; epoch?: string; raw?: string;
+      headers?: Record<string, string> } = {}) {
+      const headers: Record<string, string> = { ...options.headers };
       const token = options.token === undefined ? reader : options.token;
       if (token) headers.authorization = "Bearer " + token;
       if (options.key) headers["Idempotency-Key"] = options.key;

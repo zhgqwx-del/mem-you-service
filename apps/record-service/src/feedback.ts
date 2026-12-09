@@ -14,9 +14,12 @@ const recordSchema = z.object({
   record_id: keySchema, record_version: z.number().int().positive(), amount: z.string(), unit: z.literal("ml"),
   beverage_kind: z.literal("water"), occurred_at: z.string(), timezone: z.string(),
 });
+const sourceReference = z.object({ sourceId: keySchema, sourceGroupId: keySchema });
+const storedOutcome = z.union([outcomeSchema, z.object({ status: z.literal("history_reference"), itemId: keySchema })]);
 type Receipt = z.infer<typeof receiptSchema>;
 type Drink = z.infer<typeof recordSchema>;
 type Outcome = z.infer<typeof outcomeSchema>;
+type StoredOutcome = z.infer<typeof storedOutcome>;
 type Phase = "ready" | "creating_session" | "session_ready" | "posting_turn" | "turn_known" | "finished";
 type Binding = {
   subject_id: string;
@@ -26,7 +29,7 @@ type Binding = {
   phase: Phase;
   session_id: string | null;
   turn_id: string | null;
-  outcome: Outcome | null;
+  outcome: StoredOutcome | null;
 };
 type Feedback =
   | { status: "skipped" }
@@ -88,11 +91,24 @@ export function createRecordFeedback(options: {
   }
 
   async function advance(values: readonly string[], from: Phase, to: Phase,
-    result: { sessionId?: string; turnId?: string; outcome?: Outcome } = {}) {
+    result: { sessionId?: string; turnId?: string; outcome?: StoredOutcome } = {}) {
     return (await database.query<Binding>(`UPDATE record_feedback SET phase=$5,
       session_id=COALESCE($6,session_id), turn_id=COALESCE($7,turn_id), outcome=COALESCE($8,outcome)
       WHERE ${selectors} AND phase=$4 RETURNING *`,
     [...values, from, to, result.sessionId ?? null, result.turnId ?? null, result.outcome ?? null])).rows[0];
+  }
+
+  async function currentSource(scope: Scope, receipt: Receipt) {
+    const { rows } = await database.query(`SELECT document->>'source_id' AS "sourceId", document->>'source_group_id' AS "sourceGroupId"
+      FROM record_outbox WHERE record_id=$1 AND tenant_id=$2 AND owner_id=$3
+        AND document->>'about_entity_id'=$4 AND document->>'source_kind'='external_record'
+        AND document->'external_record_ref'->>'record_id'=$1
+        AND document->'external_record_ref'->>'external_version'=$5`,
+    [receipt.record_id, scope.tenant_id, scope.owner_id, scope.self_subject_id, String(receipt.record_version)]);
+    if (rows.length === 1) {
+      const source = sourceReference.safeParse(rows[0]);
+      if (source.success) return source.data;
+    }
   }
 
   async function progress(scope: Scope, values: readonly string[], row: Binding,
@@ -113,13 +129,15 @@ export function createRecordFeedback(options: {
     const sessionId = row.session_id;
     if (!sessionId) return pending();
     if (row.phase === "session_ready" && dispatch) {
+      const source = options.agent.historySigningKey ? await currentSource(scope, receipt).catch(() => undefined) : undefined;
+      if (options.agent.historySigningKey && !source) return pending();
       const claim = await advance(values, "session_ready", "posting_turn");
       if (!claim) return pending();
       row = claim;
       const { record_id, record_version, ...facts } = record;
       const turnId = await agent.submit(scope, sessionId, feedbackKey, {
         intent: "requested", record: facts, receipt: { status: receipt.status, record_version },
-      });
+      }, source);
       if (turnId) row = (await advance(values, "posting_turn", "turn_known", { turnId })) ?? row;
     }
 
@@ -130,9 +148,22 @@ export function createRecordFeedback(options: {
 
     const turnId = row.turn_id;
     if (!turnId) return pending();
+    if (row.outcome?.status === "history_reference") {
+      const observed = await agent.observe(scope, sessionId, turnId, feedbackKey);
+      if (!observed?.history) return pending();
+      const { outcome } = observed;
+      if (outcome.status === "completed" && outcome.itemId !== row.outcome.itemId) return pending();
+      return { ...outcome, sessionId, turnId };
+    }
     if (row.phase === "turn_known") {
-      const outcome = await agent.observe(scope, sessionId, turnId, feedbackKey);
-      if (outcome) row = (await advance(values, "turn_known", "finished", { outcome })) ?? row;
+      const observed = await agent.observe(scope, sessionId, turnId, feedbackKey);
+      if (!observed) return pending();
+      const { outcome } = observed;
+      const stored: StoredOutcome = observed.history && outcome.status === "completed"
+        ? { status: "history_reference", itemId: outcome.itemId } : outcome;
+      const finished = await advance(values, "turn_known", "finished", { outcome: stored });
+      if (!finished) return pending();
+      return { ...outcome, sessionId, turnId };
     }
     return row.outcome ? { ...outcomeSchema.parse(row.outcome), sessionId, turnId } : pending();
   }

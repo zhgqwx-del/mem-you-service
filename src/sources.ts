@@ -51,11 +51,12 @@ export function visibleReceipt(row: Operation, grant: Grant): Receipt {
   return result;
 }
 
-export async function lookupRetry(client: PoolClient, grant: Grant, key: string, requestHash: string): Promise<Receipt | undefined> {
+export async function lookupRetry(client: PoolClient, grant: Grant, key: string, requestHash: string,
+  route = "/v1/sources:upsert"): Promise<Receipt | undefined> {
   const existing = (await client.query<{ request_hash: string; operation_id: string; expired: boolean }>(
     `SELECT request_hash, operation_id, created_at + interval '30 days' <= clock_timestamp() AS expired
-      FROM idempotency_keys WHERE tenant_id=$1 AND owner_id=$2 AND grant_id=$3 AND request_key=$4`,
-    [...scopeValues(grant), grant.grant_id, key],
+      FROM idempotency_keys WHERE tenant_id=$1 AND owner_id=$2 AND grant_id=$3 AND request_key=$4 AND request_route=$5`,
+    [...scopeValues(grant), grant.grant_id, key, route],
   )).rows[0];
   if (!existing) return undefined;
   if (existing.expired) throw new ApiError(410, "IDEMPOTENCY_WINDOW_EXPIRED", "Look up the original operation before retrying.");
@@ -66,9 +67,10 @@ export async function lookupRetry(client: PoolClient, grant: Grant, key: string,
   return visibleReceipt(old, grant);
 }
 
-export async function bindRetry(client: PoolClient, grant: Grant, key: string, requestHash: string, id: string): Promise<void> {
-  await client.query(`INSERT INTO idempotency_keys (tenant_id,owner_id,grant_id,request_key,request_hash,operation_id)
-    VALUES ($1,$2,$3,$4,$5,$6)`, [...scopeValues(grant), grant.grant_id, key, requestHash, id]);
+export async function bindRetry(client: PoolClient, grant: Grant, key: string, requestHash: string, id: string,
+  route = "/v1/sources:upsert"): Promise<void> {
+  await client.query(`INSERT INTO idempotency_keys (tenant_id,owner_id,grant_id,request_key,request_hash,operation_id,request_route)
+    VALUES ($1,$2,$3,$4,$5,$6,$7)`, [...scopeValues(grant), grant.grant_id, key, requestHash, id, route]);
 }
 
 export async function insertOperation(client: PoolClient, grant: Grant, descriptor: Descriptor, receipt: Receipt): Promise<void> {
