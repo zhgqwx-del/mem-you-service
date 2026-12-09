@@ -2,6 +2,9 @@ import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { createHash, randomBytes } from "node:crypto";
+import { mkdtemp, realpath, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import type { TestContext } from "node:test";
@@ -69,7 +72,10 @@ function quote(name: string) {
   return '"' + name + '"';
 }
 
-export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: { a: string; b: string }) {
+type FixtureAccounts = { a: string; b: string };
+
+export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: FixtureAccounts,
+  lifecycle?: { agentId: string; cleanup: FixtureAccounts }) {
   const base = fixtureTarget();
   const admin = new pg.Pool({ connectionString: base.toString(), connectionTimeoutMillis: 2_000 });
   const suffix = randomBytes(6).toString("hex");
@@ -77,13 +83,17 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   const createdRoles: string[] = [];
   const pools: Pool[] = [];
   const servers: ReturnType<typeof start>[] = [];
+  const ledgerDir = lifecycle ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
   t.after(async () => {
     try {
       for (const server of servers.reverse()) await server.stop();
       await Promise.all(pools.map(pool => pool.end()));
       for (const name of createdDatabases.reverse()) await admin.query("DROP DATABASE " + quote(name));
       for (const name of createdRoles.reverse()) await admin.query("DROP ROLE " + quote(name));
-    } finally { await admin.end(); }
+    } finally {
+      await admin.end();
+      if (ledgerDir) await rm(ledgerDir, { recursive: true, force: true });
+    }
   });
   const version = (await admin.query("SHOW server_version_num")).rows[0].server_version_num;
   assert.equal(Math.floor(Number(version) / 10_000), 17);
@@ -146,6 +156,10 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     memoryTokens.readA = historyReaders.a;
     memoryTokens.readB = historyReaders.b;
   }
+  const lifecycleControls = lifecycle ? {
+    a: { erase: randomBytes(24).toString("hex"), access: randomBytes(24).toString("hex") },
+    b: { erase: randomBytes(24).toString("hex"), access: randomBytes(24).toString("hex") },
+  } : undefined;
   for (const [account, importer, reader] of [[alice, memoryTokens.importA, memoryTokens.readA], [bob, memoryTokens.importB, memoryTokens.readB]] as const) {
     await productOwner.query(`INSERT INTO accounts (identity_issuer,identity_subject,tenant_id,owner_id,self_subject_id)
       VALUES ($1,$2,$3,$4,$5)`, [local.config.issuer, account.subject, account.tenant_id, account.owner_id, account.self_subject_id]);
@@ -153,13 +167,26 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
       [account.tenant_id, account.owner_id, account.stream]);
     await memoryOwner.query(`INSERT INTO external_streams (tenant_id,owner_id,stream_id,system_id,applied_through_seq,highest_received_seq)
       VALUES ($1,$2,$3,'diandi-record-service',10,10)`, [account.tenant_id, account.owner_id, account.stream]);
-    const grants = [[importer, "trusted_importer", ["source.write","operation.read"]],
-      [reader, "trusted_adapter", ["operation.read","evidence.read", ...(historyReaders ? ["context.read"] : [])]]] as const;
-    for (const [token, caller, actions] of account === alice ? [...grants, [memoryTokens.model, "model_tool", ["source.write"]] as const] : grants) {
+    const fixtureAccount = account === alice ? "a" : "b";
+    const controls = lifecycleControls?.[fixtureAccount];
+    const grants: [string, string, string[]][] = [[importer, "trusted_importer", ["source.write", "operation.read"]],
+      [reader, "trusted_adapter", ["operation.read", "evidence.read", ...(historyReaders ? ["context.read"] : []),
+        ...(lifecycle ? ["consumer.manage"] : [])]]];
+    if (account === alice) grants.push([memoryTokens.model, "model_tool", ["source.write"]]);
+    if (controls) grants.push([controls.erase, "trusted_adapter", ["memory.erase", "operation.read", "evidence.read"]]);
+    for (const [token, caller, actions] of grants) {
       const hash = createHash("sha256").update(token).digest("hex");
       await memoryOwner.query(`INSERT INTO grants (token_hash,tenant_id,owner_id,grant_id,agent_id,caller_type,policy_epoch,actions,entities,domains,streams)
-        VALUES ($1,$2,$3,$4,'ac08-agent',$5,1,$6,$7,$8,$9)`, [hash, account.tenant_id, account.owner_id, hash.slice(0,16), caller,
+        VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10)`, [hash, account.tenant_id, account.owner_id, hash.slice(0, 16), lifecycle?.agentId ?? "ac08-agent", caller,
         actions, [account.self_subject_id], ["hydration"], [account.stream]]);
+    }
+    if (lifecycle && controls) {
+      for (const [token, actions] of [[controls.access, ["access.manage"]],
+        [lifecycle.cleanup[fixtureAccount], ["changes.read", "consumer.ack"]]] as const) {
+        await memoryOwner.query(`INSERT INTO lifecycle_service_clients (token_hash,tenant_id,owner_id,agent_id,actions)
+          VALUES ($1,$2,$3,$4,$5)`, [createHash("sha256").update(token).digest("hex"), account.tenant_id,
+          account.owner_id, lifecycle.agentId, actions]);
+      }
     }
   }
 
@@ -177,6 +204,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
       : { MEMORY_FIXTURE_PORT: port, MEMORY_FIXTURE_INTERVAL: String(workerIntervalMs) };
     const server = start(new URL(entry, import.meta.url), {
       MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
+      ...(ledgerDir ? { MEMORY_CONTROL_LEDGER_DIR: ledgerDir } : {}),
     }, /Memory D1 listening at (http:\/\/127\.0\.0\.1:\d+)/);
     servers.push(server);
     return server;
@@ -209,7 +237,8 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   })));
   return {
     issuer: local, tokens: { a: local.token(alice.subject), b: local.token(bob.subject) },
-    memoryTokens, productOwner, productApi, productAudit, memoryAudit, productUrl, memoryUrl, record: request(productUrl), memory: request(memoryUrl),
+    memoryTokens, lifecycleControls, productOwner, productApi, productAudit, memoryAudit, productUrl, memoryUrl,
+    record: request(productUrl), memory: request(memoryUrl),
     async restartProduct() {
       await product.stop();
       product = startProduct(new URL(productUrl).port);

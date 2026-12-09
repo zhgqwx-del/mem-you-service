@@ -5,6 +5,7 @@ const database = connectDatabase(process.env.MEMORY_DATABASE_URL!, process.env.M
 const memory = await startMemoryServer({
   database, port: Number(process.env.MEMORY_FIXTURE_PORT ?? "0"),
   workerIntervalMs: Number(process.env.MEMORY_FIXTURE_INTERVAL ?? "15"),
+  controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR,
   fault(point) {
     if (point === process.env.MEMORY_FIXTURE_FAULT) process.kill(process.pid, "SIGKILL");
   },

@@ -12,7 +12,8 @@ async function visibleSource(client: PoolClient, grant: Grant, sourceId: string)
     `SELECT s.entity_id,s.domains,s.head_version,b.stream_id,r.document FROM sources s
       JOIN source_revisions r ON r.tenant_id=s.tenant_id AND r.owner_id=s.owner_id AND r.source_id=s.source_id AND r.version=s.head_version
       LEFT JOIN external_bindings b ON b.tenant_id=s.tenant_id AND b.owner_id=s.owner_id AND b.source_id=s.source_id
-      WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.source_id=$3`,
+      WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.source_id=$3 AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_erased_sources d WHERE (d.tenant_id,d.owner_id,d.source_id)=(s.tenant_id,s.owner_id,s.source_id))`,
     [...scopeValues(grant), sourceId],
   )).rows[0];
   return row && canSee(grant, row) ? row : undefined;
@@ -82,11 +83,14 @@ async function project(client: PoolClient, grant: Grant, request: EvidenceReques
   return { results, tracking_status: "uncontrolled", freshness: { read_after_satisfied: true } };
 }
 
-export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest) {
+export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest, lifecycle = false) {
   const deadline = performance.now() + request.deadline_ms;
   do {
     const result = await transaction(database, async (client) => {
       const grant = await authorize(client, auth, "evidence.read");
+      if (lifecycle && grant.actions.includes("consumer.manage")) {
+        throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Use the registered hydration context for this reader.");
+      }
       if (!(await readReady(client, grant, request.read_after))) return undefined;
       return project(client, grant, request);
     }, true);

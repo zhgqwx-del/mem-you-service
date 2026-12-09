@@ -7,6 +7,9 @@ import { prepareContext, validateContext } from "./context.ts";
 import { transaction } from "./db.ts";
 import { readEvidence } from "./evidence.ts";
 import { receiveExternal } from "./import.ts";
+import type { LifecycleAdmission } from "./lifecycle-admission.ts";
+import { acknowledgeChanges, readChanges, registerConsumer } from "./lifecycle-consumers.ts";
+import { eraseSource, observeLifecycleOperation, revokeGrant } from "./lifecycle-operations.ts";
 import { rememberHydration, reviseHydration } from "./memories.ts";
 import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parsePrepare, parseSource, parseValidate, tooLarge, unsupported } from "./protocol.ts";
 import { observeOperation, writeSync, type Fault } from "./sources.ts";
@@ -86,12 +89,15 @@ function json(response: ServerResponse, status: number, requestId: string, body:
   response.end(JSON.stringify({ api_version: "v1", request_id: requestId, server_time: new Date().toISOString(), ...body }));
 }
 
-export async function handleMemoryRequest(database: Pool, request: IncomingMessage, response: ServerResponse, fault?: Fault) {
+export async function handleMemoryRequest(database: Pool, request: IncomingMessage, response: ServerResponse, fault?: Fault,
+  lifecycle?: LifecycleAdmission) {
   const requestId = randomUUID();
-  try {
+  const dispatch = async () => {
     const url = new URL(request.url ?? "/", "http://localhost");
     const auth = credential(request.headers);
     const path = url.pathname;
+    const journal = lifecycle?.journal;
+    const requestKey = () => idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
     if (request.method === "POST" && path === "/v1/sources:upsert") {
       emptyQuery(url);
       const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
@@ -104,20 +110,64 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     if (request.method === "POST" && path === "/v1/evidence:batchGet") {
       emptyQuery(url);
       const payload = parseEvidence(await jsonBody(request, 262_144));
-      json(response, 200, requestId, await readEvidence(database, auth, payload));
+      json(response, 200, requestId, await readEvidence(database, auth, payload, !!journal));
       return;
     }
     if (request.method === "POST" && path === "/v1/context:prepare") {
       emptyQuery(url);
       const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
       const input = parsePrepare(await jsonBody(request, 16_384));
-      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request)));
+      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request), !!journal));
       return;
     }
     if (request.method === "POST" && path === "/v1/bundles:validate") {
       emptyQuery(url);
-      json(response, 200, requestId, await validateContext(database, auth, parseValidate(await jsonBody(request, 16_384)), contextScope(request)));
+      json(response, 200, requestId, await validateContext(database, auth, parseValidate(await jsonBody(request, 16_384)), contextScope(request), !!journal));
       return;
+    }
+    if (journal) {
+      if (request.method === "POST" && path === "/v1/forget") {
+        emptyQuery(url);
+        json(response, 200, requestId, await eraseSource(database, journal, auth, requestKey(),
+          await jsonBody(request, 4_096), contextScope(request), fault));
+        return;
+      }
+      if (request.method === "POST" && path === "/v1/access:apply") {
+        emptyQuery(url);
+        json(response, 200, requestId, await revokeGrant(database, journal, auth, requestKey(),
+          await jsonBody(request, 4_096), contextScope(request), fault));
+        return;
+      }
+      if (request.method === "POST" && path === "/v1/consumers:register") {
+        emptyQuery(url);
+        json(response, 200, requestId, await registerConsumer(database, auth, requestKey(),
+          await jsonBody(request, 4_096), contextScope(request)));
+        return;
+      }
+      const ack = /^\/v1\/consumers\/([^/]+):ack$/.exec(path);
+      if (request.method === "POST" && ack) {
+        emptyQuery(url);
+        const consumer = id.safeParse(ack[1]);
+        if (!consumer.success) throw invalid("Invalid consumer identifier.");
+        json(response, 200, requestId, await acknowledgeChanges(database, auth, consumer.data, requestKey(),
+          await jsonBody(request, 16_384), contextScope(request)));
+        return;
+      }
+      if (request.method === "GET" && path === "/v1/changes") {
+        emptyBody(request);
+        for (const param of url.searchParams.keys()) {
+          if (!["consumer_id", "cursor", "limit"].includes(param)) throw new ApiError(400, "UNKNOWN_FIELD", "Unknown query parameter.");
+          if (url.searchParams.getAll(param).length !== 1) throw invalid("Duplicate query parameter.");
+        }
+        const consumer = id.safeParse(url.searchParams.get("consumer_id"));
+        const cursor = id.optional().safeParse(url.searchParams.get("cursor") ?? undefined);
+        const limit = url.searchParams.get("limit") ?? "100";
+        if (!consumer.success || !cursor.success || !/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) {
+          throw invalid("Invalid change feed query.");
+        }
+        json(response, 200, requestId, await readChanges(database, auth, consumer.data, cursor.data, Number(limit), contextScope(request)));
+        return;
+      }
     }
     if (request.method === "POST" && path === "/v1/memories:remember") {
       emptyQuery(url);
@@ -140,6 +190,13 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       const operationId = id.safeParse(target[1]);
       if (!operationId.success) throw invalid("Invalid operation identifier.");
       const { wait, after } = getPoll(url);
+      if (journal) {
+        const control = await observeLifecycleOperation(database, auth, operationId.data);
+        if (control) {
+          json(response, 200, requestId, control);
+          return;
+        }
+      }
       const deadline = performance.now() + wait;
       let state = await observeOperation(database, auth, operationId.data);
       while (!response.destroyed && wait > 0 && performance.now() < deadline
@@ -154,7 +211,9 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       emptyBody(request);
       emptyQuery(url);
       await transaction(database, (client) => authorize(client, auth, "service.discover"), true);
-      json(response, 200, requestId, capabilities);
+      json(response, 200, requestId, journal ? { ...capabilities,
+        features: [...capabilities.features, "forget", "changes", "consumer_ack"],
+        consumer_profiles: ["local_hydration_lifecycle"] } : capabilities);
       return;
     }
     if ((request.method === "POST" && (disabledPosts.has(path) || disabledOperation.test(path)))
@@ -165,6 +224,10 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     }
     request.resume();
     throw missing();
+  };
+  try {
+    if (lifecycle) await lifecycle.run(dispatch);
+    else await dispatch();
   } catch (error) {
     if (response.destroyed) return;
     request.resume();

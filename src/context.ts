@@ -4,7 +4,8 @@ import type { Pool, PoolClient } from "pg";
 import { authorize, checkScope, lockOwner, scopeValues, type Credential, type Grant, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
 import { readReady } from "./evidence.ts";
-import { ApiError, fingerprint, hash, missing, type PrepareRequest, type ValidateRequest } from "./protocol.ts";
+import { assertConsumerContext } from "./lifecycle-consumers.ts";
+import { ApiError, fingerprint, hash, missing, unsupported, type PrepareRequest, type ValidateRequest } from "./protocol.ts";
 import type { StoredSource } from "./sources.ts";
 
 const ttlMs = 5 * 60 * 1_000;
@@ -38,6 +39,8 @@ type Bundle = {
   snapshot: Snapshot;
   metadata: Metadata;
   expires_at: Date;
+  consumer_id: string | null;
+  lifecycle_invalidated: boolean;
 };
 
 type Selection = {
@@ -108,7 +111,7 @@ function expired(bundle: Bundle): boolean {
 }
 
 async function currentSources(client: PoolClient, grant: Grant, bundle: Bundle): Promise<Source[] | undefined> {
-  if (bundle.snapshot.policy_epoch !== Number(grant.policy_epoch)
+  if (bundle.lifecycle_invalidated || bundle.snapshot.policy_epoch !== Number(grant.policy_epoch)
     || !grant.entities.includes(bundle.entity_id) || !grant.domains.includes("hydration")) return undefined;
   const refs = bundle.snapshot.dependencies;
   const visible = await sources(client, grant, { entityId: bundle.entity_id, ids: refs.map(ref => ref.id), limit: refs.length });
@@ -166,11 +169,13 @@ async function withFreshness<T>(database: Pool, deadlineMs: number, readOnly: bo
   throw freshnessTimeout();
 }
 
-export function prepareContext(database: Pool, auth: Credential, key: string, request: PrepareRequest, expectedScope?: Scope) {
+export function prepareContext(database: Pool, auth: Credential, key: string, request: PrepareRequest, expectedScope?: Scope, lifecycle = false) {
+  if (!lifecycle && request.consumer_id) throw unsupported();
   return withFreshness(database, request.deadline_ms, false, async client => {
     const grant = await contextGrant(client, auth, expectedScope, true);
     checkScope(grant, { entity_id: request.about_entity_id, domains });
     await lockOwner(client, grant);
+    const consumer = lifecycle ? await assertConsumerContext(client, grant, request.consumer_id, request.turn_ref.session_id) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
 
     const scope = [...scopeValues(grant), grant.grant_id];
@@ -189,6 +194,10 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
     const bound = (await client.query(`SELECT 1 FROM context_bundles
       WHERE (tenant_id,owner_id,grant_id,session_id,turn_id,preparation_revision)=($1,$2,$3,$4,$5,$6)`, [...scope, ...turn])).rowCount;
     if (bound) throw new ApiError(409, "PREPARATION_REVISION_CONFLICT", "The turn preparation revision is already bound.");
+    if (consumer && (await client.query(`SELECT 1 FROM context_bundles WHERE (tenant_id,owner_id,consumer_id)=($1,$2,$3)`,
+      [...scopeValues(grant), consumer.consumer_id])).rowCount) {
+      throw new ApiError(409, "PREPARATION_REVISION_CONFLICT", "The local consumer can bind one protected bundle.");
+    }
 
     const candidates = await sources(client, grant, { entityId: request.about_entity_id,
       timeBasis: request.time_basis, exclude: request.current_input, limit: request.max_items + 1 });
@@ -207,6 +216,7 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
     const bundle: Bundle = {
       bundle_id: randomUUID(), entity_id: request.about_entity_id, request_hash: requestHash,
       bundle_hash: `sha256:${hash(body.canonical_injection)}`, expires_at: new Date(now.getTime() + ttlMs),
+      consumer_id: consumer?.consumer_id ?? null, lifecycle_invalidated: false,
       metadata: { time_basis: request.time_basis, snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated },
       snapshot: {
         policy_epoch: Number(grant.policy_epoch),
@@ -216,16 +226,19 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
       },
     };
     await client.query(`INSERT INTO context_bundles
-        (bundle_id,tenant_id,owner_id,grant_id,entity_id,session_id,turn_id,preparation_revision,request_key,request_hash,bundle_hash,snapshot,metadata,expires_at)
-        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14)`,
-    [bundle.bundle_id, ...scope, bundle.entity_id, ...turn, key, requestHash, bundle.bundle_hash, bundle.snapshot, bundle.metadata, bundle.expires_at]);
+        (bundle_id,tenant_id,owner_id,grant_id,entity_id,session_id,turn_id,preparation_revision,request_key,request_hash,bundle_hash,snapshot,metadata,expires_at,consumer_id)
+        VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)`,
+    [bundle.bundle_id, ...scope, bundle.entity_id, ...turn, key, requestHash, bundle.bundle_hash, bundle.snapshot, bundle.metadata, bundle.expires_at,
+      bundle.consumer_id]);
     return bundleResponse(bundle, visible);
   });
 }
 
-export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope) {
+export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope, lifecycle = false) {
+  if (!lifecycle && request.consumer_id) throw unsupported();
   return withFreshness(database, request.deadline_ms, true, async client => {
     const grant = await contextGrant(client, auth, expectedScope);
+    const consumer = lifecycle ? await assertConsumerContext(client, grant, request.consumer_id) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
     const { rows } = await client.query<Bundle>(`SELECT * FROM context_bundles
       WHERE (tenant_id,owner_id,grant_id)=($1,$2,$3) AND bundle_id=ANY($4::text[])`,
@@ -234,7 +247,7 @@ export function validateContext(database: Pool, auth: Credential, request: Valid
     const results: Array<Record<string, unknown>> = [];
     for (const bundle_id of request.bundle_ids) {
       const bundle = indexed.get(bundle_id);
-      if (!bundle) results.push({ bundle_id, status: "unavailable" });
+      if (!bundle || bundle.consumer_id !== (consumer?.consumer_id ?? null)) results.push({ bundle_id, status: "unavailable" });
       else if (expired(bundle)) results.push({ bundle_id, status: "expired", replacement_action: "prepare_new_bundle" });
       else if (!(await currentSources(client, grant, bundle))) results.push({ bundle_id, status: "invalidated",
         reason_codes: ["dependency_changed"], requires_context_reset: true, replacement_action: "prepare_new_bundle" });

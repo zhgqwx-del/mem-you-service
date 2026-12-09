@@ -7,7 +7,8 @@ import {
 import { transaction } from "./db.ts";
 import { ApiError, fingerprint, missing, unsupported, type InputSelector, type SourceDocument } from "./protocol.ts";
 
-export type FaultPoint = "beforeSyncCommit" | "afterSyncCommit" | "afterReceiveCommit" | "beforeApplyCommit" | "afterApplyCommit";
+export type FaultPoint = "beforeSyncCommit" | "afterSyncCommit" | "afterReceiveCommit" | "beforeApplyCommit" | "afterApplyCommit"
+  | "afterLifecycleIntent";
 export type Fault = (point: FaultPoint) => void;
 export type Receipt = Record<string, unknown> & {
   operation_id: string;

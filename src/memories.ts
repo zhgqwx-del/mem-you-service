@@ -34,7 +34,7 @@ const correction = z.object({
 }).strict();
 
 type Projection = z.infer<typeof projection>;
-type Memory = { memory_id: string; entity_id: string; source_group_id: string; head_version: string };
+type Memory = { memory_id: string; entity_id: string; source_group_id: string; head_version: string; erased?: boolean };
 
 type Source = { entity_id: string; domains: string[]; group_id: string; head_version: string; document: StoredSource };
 const conflict = () => new ApiError(409, "VERSION_CONFLICT", "The recorded dependency or memory version has changed.");
@@ -115,9 +115,9 @@ export function reviseHydration(database: Pool, auth: Credential, key: string, m
   return transaction(database, async client => {
     const grant = await memoryGrant(client, auth, "memory.revise");
     const scope = scopeValues(grant);
-    const memory = (await client.query<Memory>(`SELECT memory_id,entity_id,source_group_id,head_version FROM memories
+    const memory = (await client.query<Memory>(`SELECT memory_id,entity_id,source_group_id,head_version,erased FROM memories
       WHERE (tenant_id,owner_id,memory_id)=($1,$2,$3)`, [...scope, memoryId])).rows[0];
-    if (!memory) throw missing();
+    if (!memory || memory.erased) throw missing();
     checkScope(grant, { entity_id: memory.entity_id, domains: memoryDomains });
     const prior = await lookupRetry(client, grant, key, requestHash, route);
     if (fingerprint(input.replacement.source_refs) !== fingerprint(input.supporting_source_refs)) throw invalidEvidence();

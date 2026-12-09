@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -90,11 +90,13 @@ export function translate(event: RecordEvent, refs?: Array<{ source_id: string; 
   return request;
 }
 
-export async function environment(t: TestContext) {
+export async function environment(t: TestContext, options: { lifecycle?: boolean } = {}) {
   const url = process.env.MEMORY_TEST_DATABASE_URL;
   assert.ok(url, "Set MEMORY_TEST_DATABASE_URL to an isolated PostgreSQL 17 database");
   const schema = "d1_" + randomUUID().replace(/-/g, "");
   const path = mkdtempSync(join(tmpdir(), "memory-d1-"));
+  const ledger = options.lifecycle ? join(path, "lifecycle-control") : undefined;
+  if (ledger) mkdirSync(ledger, { mode: 0o700 });
   const database = connectDatabase(url, schema);
   const servers: Array<{ stop(): Promise<void> }> = [];
   let records: ProductFixture | undefined;
@@ -129,9 +131,10 @@ export async function environment(t: TestContext) {
     return { receipts, events: records.listOutbox().map(({ event }) => event), records };
   }
 
-  async function start(options: { fault?: string; interval?: number } = {}) {
+  async function start(options: { fault?: string; interval?: number; withoutLedger?: boolean } = {}) {
     const child = spawn(process.execPath, [fileURLToPath(new URL("./server-child.ts", import.meta.url))], {
       env: { ...process.env, MEMORY_DATABASE_URL: url, MEMORY_DB_SCHEMA: schema,
+        MEMORY_CONTROL_LEDGER_DIR: options.withoutLedger ? undefined : ledger,
         MEMORY_FIXTURE_FAULT: options.fault ?? "", MEMORY_FIXTURE_INTERVAL: String(options.interval ?? 15) },
       stdio: ["ignore", "ignore", "pipe", "ipc"],
     });

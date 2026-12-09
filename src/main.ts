@@ -5,22 +5,26 @@ import type { Pool } from "pg";
 import { connectDatabase, verifySchema } from "./db.ts";
 import { handleMemoryRequest } from "./http.ts";
 import { applyNext } from "./import.ts";
+import { openLifecycle } from "./lifecycle-admission.ts";
 import type { Fault } from "./sources.ts";
 
-export async function startMemoryServer(options: { database: Pool; port: number; workerIntervalMs?: number; fault?: Fault }) {
+export async function startMemoryServer(options: {
+  database: Pool; port: number; workerIntervalMs?: number; fault?: Fault; controlLedgerDirectory?: string;
+}) {
   await verifySchema(options.database);
+  const lifecycle = await openLifecycle(options.database, options.controlLedgerDirectory);
   const server = createServer((request, response) => {
-    void handleMemoryRequest(options.database, request, response, options.fault).catch(() => response.destroy());
+    void handleMemoryRequest(options.database, request, response, options.fault, lifecycle).catch(() => response.destroy());
   });
   const listening = once(server, "listening");
   server.listen(options.port, "127.0.0.1");
-  await listening;
+  try { await listening; } catch (error) { await lifecycle.close(); throw error; }
   let applying: Promise<unknown> | undefined;
   let unavailable = false;
   const interval = options.workerIntervalMs ?? 25;
   const worker = interval > 0 ? setInterval(() => {
     if (applying) return;
-    applying = applyNext(options.database, options.fault)
+    applying = lifecycle.run(() => applyNext(options.database, options.fault))
       .then(() => { unavailable = false; })
       .catch(() => {
         if (!unavailable) process.stderr.write("Memory import worker is temporarily unavailable\n");
@@ -32,8 +36,10 @@ export async function startMemoryServer(options: { database: Pool; port: number;
     url,
     async close() {
       clearInterval(worker);
-      await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
-      await applying;
+      try {
+        await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
+        await applying;
+      } finally { await lifecycle.close(); }
     },
   };
 }
@@ -43,7 +49,7 @@ if (import.meta.main) {
   try {
     const port = Number(process.env.MEMORY_PORT ?? 8083);
     if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("Invalid Memory listen port");
-    const memory = await startMemoryServer({ database, port });
+    const memory = await startMemoryServer({ database, port, controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR });
     process.stdout.write(`Memory D1 listening at ${memory.url}\n`);
     let stopped = false;
     function close() {

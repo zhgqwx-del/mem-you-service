@@ -236,7 +236,7 @@ export function parsePrepare(payload: unknown): PrepareRequest {
   if (input.text && Buffer.byteLength(input.text) > 4_096) throw tooLarge();
   if (value.tokenizer_id && Buffer.byteLength(value.tokenizer_id) > 64) throw invalid("Tokenizer identifier exceeds 64 bytes.");
   if (value.purpose !== "respond_to_record" || value.domains.length !== 1 || value.domains[0] !== "hydration"
-    || value.consumer_id || (!input.source_id && !input.source_group_id)) throw unsupported();
+    || (!value.consumer_id && !input.source_id && !input.source_group_id)) throw unsupported();
   validateReadAfter(value.read_after);
   return value;
 }
@@ -253,6 +253,5 @@ export function parseValidate(payload: unknown): ValidateRequest {
   const value = decode(validateBundles, payload) as ValidateRequest;
   unique(value.bundle_ids);
   validateReadAfter(value.read_after);
-  if (value.consumer_id) throw unsupported();
   return value;
 }
