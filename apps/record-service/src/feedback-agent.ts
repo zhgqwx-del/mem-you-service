@@ -1,12 +1,17 @@
 import { createHmac } from "node:crypto";
 import { z } from "zod";
 import type { Scope } from "./auth.ts";
+import type { HistoryAnswerField } from "./history-answer.ts";
 import { keySchema } from "./protocol.ts";
 
 export type Transport = (request: Request) => Promise<Response>;
 export type AgentConfig = { origin: string; tenantId: string; apiKey: string; id: string; version: number; historySigningKey?: string };
 type SourceReference = { sourceId: string; sourceGroupId: string };
-export type HistoryQuery = { text: string; timeBasis: "recorded_at" | "occurred" };
+export type HistoryQuery = {
+  text: string;
+  timeBasis: "recorded_at" | "occurred";
+  answerFields?: readonly HistoryAnswerField[];
+};
 export const historyQuerySchema = z.string().refine(value => value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 4_096);
 
 export const outcomeSchema = z.discriminatedUnion("status", [
@@ -84,7 +89,9 @@ export function feedbackAgent(config: AgentConfig, transport: Transport) {
         if (!source) throw new Error("Cannot authorize history without the current record source");
         const { sourceId, sourceGroupId } = source;
         const entityId = scope.self_subject_id;
-        const queryFields = historyQuery ? [historyQuery.text, historyQuery.timeBasis] : [];
+        const queryFields = historyQuery
+          ? [historyQuery.text, historyQuery.timeBasis, ...(historyQuery.answerFields ? [historyQuery.answerFields] : [])]
+          : [];
         const signature = createHmac("sha256", signingKey)
           .update(JSON.stringify([tenantId, scope.owner_id, sessionId, key, entityId, sourceId, sourceGroupId, ...queryFields]), "utf8")
           .digest("hex");

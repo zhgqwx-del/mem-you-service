@@ -141,10 +141,11 @@ export function createRecordFeedback(options: {
       row = claim;
       const { record_id, record_version, ...facts } = record;
       const text = submission.historyQuery;
+      const historicalAnswer = historyAnswerContext(text);
       const query: HistoryQuery | undefined = text === undefined ? undefined : {
         text, timeBasis: parseHydrationCalendarDate(text) ? "occurred" : "recorded_at",
+        ...(historicalAnswer ? { answerFields: historicalAnswer.history_answer_fields } : {}),
       };
-      const historicalAnswer = historyAnswerContext(text);
       const saved = { status: receipt.status, record_version };
       const modelInput = historicalAnswer
         ? { intent: "requested", receipt: saved, ...historicalAnswer }

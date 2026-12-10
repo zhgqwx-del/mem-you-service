@@ -32,6 +32,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   const owner = env.tokens.a;
   const other = env.tokens.b;
   const answerEvaluation = process.env.DIANDI_TEST_D8_ANSWERS === "1";
+  const answerAbstention = process.env.DIANDI_TEST_D9_ABSTENTION === "1";
   const h5Options = { baseUrl, serviceApiKey, id, version, productUrl: env.productUrl };
   const h5 = process.env.DIANDI_TEST_D7_H5 === "1" ? {
     a: await startRecordH5(t, { ...h5Options, ownerId: alice.owner_id, productToken: owner }),
@@ -337,6 +338,76 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await unchanged(aRecord, owner);
   await unchanged(bRecord, other);
 
+  async function verifyAbstentions() {
+    const eraser = controls?.a.erase;
+    assert.ok(h5 && answerEvaluation && eraser && aAmountAnswer);
+    // The product's normal drink API always supplies a timestamp. Import one legitimate
+    // legacy source with unknown occurrence through the registered Memory stream.
+    const unknownSource = randomUUID();
+    const eventId = randomUUID();
+    const { rows: streamRows } = await env.productOwner.query(`UPDATE record_streams
+      SET last_sequence=last_sequence+1 WHERE tenant_id=$1 AND owner_id=$2
+      RETURNING last_sequence`, [alice.tenant_id, alice.owner_id]);
+    assert.equal(streamRows.length, 1);
+    const legacyDocument = {
+      source_id: unknownSource, source_group_id: randomUUID(), about_entity_id: alice.self_subject_id,
+      source_kind: "external_record", mode: "ordered_import", authority_kind: "external_committed", lifecycle: "active",
+      domains: ["hydration"], timezone: drink.timezone, recorded_at: "2026-11-28T08:20:00-08:00",
+      occurred: { time_precision: "unknown", timezone: drink.timezone },
+      content: { structured: { schema_id: "hydration.beverage", schema_version: 1,
+        data: { value: "912", unit: "ml", beverage_kind: "water" } } },
+      external_record_ref: { system_id: "diandi-record-service", record_id: randomUUID(), external_version: "1" },
+      upstream_change: { stream_id: alice.stream, stream_seq: Number(streamRows[0]!.last_sequence), event_id: eventId },
+    };
+    const imported = await env.memory("/v1/sources:upsert", env.memoryTokens.importA, legacyDocument, eventId);
+    assert.ok([200, 202].includes(imported.status), JSON.stringify(imported.body));
+    await eventually(async () => {
+      const status = await env.memory(`/v1/operations/${imported.body.operation_id}`, env.memoryTokens.importA);
+      assert.equal(status.status, 200);
+      return status.body.status === "applied";
+    });
+    const first = await applied(await result("d9-two-candidates-first", owner, "913", false, undefined, "2026-11-26T11:00:00-08:00"));
+    const second = await applied(await result("d9-two-candidates-second", owner, "913", false, undefined, "2026-11-27T15:00:00-08:00"));
+    const abstention = "无法确定。";
+    const queryAt = "2026-11-29T17:00:00-08:00";
+    const messages = {
+      noEvidence: "之前那次 0.911 升是什么时候？",
+      missingOccurrence: "之前那次 0.912 升是什么时候？",
+      twoCandidates: "之前那次 0.913 升是什么时候？",
+    };
+    const empty = await feedback("d9-no-evidence", owner, alice.owner_id, "470", abstention, messages.noEvidence, queryAt);
+    const missing = await feedback("d9-missing-occurrence", owner, alice.owner_id, "471", abstention, messages.missingOccurrence, queryAt);
+    const multiple = await feedback("d9-ambiguous", owner, alice.owner_id, "472", abstention, messages.twoCandidates, queryAt);
+    assert.deepEqual(await result("d9-no-evidence", owner), empty.completed);
+    assert.deepEqual(await result("d9-missing-occurrence", owner), missing.completed);
+    assert.deepEqual(await result("d9-ambiguous", owner), multiple.completed);
+
+    const eraseUnknown = await env.memory("/v1/forget", eraser, {
+      mode: "erase", targets: { source_ids: [unknownSource] }, reason_code: "user_requested",
+    }, "d9-erase-missing-occurrence-source");
+    assert.equal(eraseUnknown.status, 200, JSON.stringify(eraseUnknown.body));
+    // Source erasure advances the owner's policy and schedules cleanup for every scoped consumer.
+    const expectedConsumers = [aOld, aAmountAnswer, aAfter, empty, missing, multiple].map(item => item.reply.sessionId).sort();
+    const { rows: notifications } = await env.memoryAudit.query<{ consumer_id: string }>(`SELECT consumer_id FROM lifecycle_changes
+      WHERE tenant_id=$1 AND owner_id=$2 AND operation_id=$3 ORDER BY consumer_id`,
+    [alice.tenant_id, alice.owner_id, eraseUnknown.body.operation_id]);
+    assert.deepEqual(notifications.map(item => item.consumer_id), expectedConsumers);
+    await acknowledged(eraseUnknown.body.operation_id, eraser, expectedConsumers.length);
+    await checkpoint("verify-cleaned", missing.reply);
+    assert.equal((await noOldFeedback(missing.completed, "d9-missing-occurrence", owner, missing.reply)).feedback.status, "failed");
+
+    return {
+      messages,
+      unknownSource,
+      ambiguousSources: [first.document.source_id, second.document.source_id],
+      abstentions: 3,
+      receiptsPreserved: true,
+      erasedAbstentionUnreadable: true,
+    };
+  }
+
+  const abstentionEvidence = answerAbstention ? await verifyAbstentions() : undefined;
+
   if (h5) assert.ok(foreign && aOld.current && bOld.current);
   console.log("DIANDI-004 evidence " + JSON.stringify({
     DIANDI006: { queryReplayPreserved: true, changedOrMissingQueryRejected: true, distractorSourceId: distractor.document.source_id },
@@ -347,6 +418,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
     } } : {}),
     ...(aAmountAnswer?.current ? { DIANDI008: { amountQuerySourceId: aAmountAnswer.current.sourceId,
       historySourceId: sourceA, timeQueryHistoryFeedbackHidden: true, amountQueryHistoryFeedbackHidden: true } } : {}),
+    ...(abstentionEvidence ? { DIANDI009: abstentionEvidence } : {}),
     AC01: { eraseOperation, sourceId: sourceA, snapshotPurged: true, originalImportReplayed: true, originalReceiptPreserved: true },
     AC02: { revokeOperation, sourceId: bEvent.document.source_id, priorGrantRejected: true, distinctOwnerStillReadable: true },
     AC03: { eraseSession: aOld.reply.sessionId, revokeSession: bOld.reply.sessionId, durableScrubsChecked: true },

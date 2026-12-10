@@ -1,7 +1,7 @@
 import { planHydrationQuery } from "../../../src/hydration-query.ts";
 import { parseHydrationCalendarDate } from "../../../src/hydration-time-query.ts";
 
-type HistoryAnswerField = "occurred_at" | "amount_ml";
+export type HistoryAnswerField = "occurred_at" | "amount_ml";
 
 const timeQuestion = /什么时候|什么时间|哪(?:一)?[天日]|几点(?:钟)?|何时/u;
 const amountQuestion = /(?:喝|饮)(?:了|过)?多少(?:水)?|(?:饮水量|喝水量)(?:是)?多少|(?:多少|几)(?:毫升|公升|升)/u;
