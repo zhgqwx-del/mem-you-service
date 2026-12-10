@@ -6,7 +6,8 @@ import { keySchema } from "./protocol.ts";
 
 export type Transport = (request: Request) => Promise<Response>;
 export type AgentConfig = { origin: string; tenantId: string; apiKey: string; id: string; version: number; historySigningKey?: string };
-type SourceReference = { sourceId: string; sourceGroupId: string };
+export type SourceReference = { sourceId: string; sourceGroupId: string };
+export type WeightReview = { sourceVersion: number };
 export type HistoryQuery = {
   text: string;
   timeBasis: "recorded_at" | "occurred";
@@ -83,7 +84,11 @@ export function feedbackAgent(config: AgentConfig, transport: Transport) {
       const value = await request(scope, "/v1/sessions", session, 201, { agentId: id, agentVersion: version });
       if (value?.tenantId === scope.tenant_id && value.userId === scope.owner_id) return value.id;
     },
-    async submit(scope: Scope, sessionId: string, key: string, facts: object, source?: SourceReference, historyQuery?: HistoryQuery) {
+    async submit(scope: Scope, sessionId: string, key: string, facts: object, source?: SourceReference,
+      historyQuery?: HistoryQuery, weightReview?: WeightReview) {
+      if (weightReview && (!signingKey || historyQuery || !Number.isSafeInteger(weightReview.sourceVersion) || weightReview.sourceVersion < 1)) {
+        throw new Error("Invalid protected weight review descriptor");
+      }
       const metadata: Record<string, unknown> = { diandiFeedbackKey: key };
       if (signingKey) {
         if (!source) throw new Error("Cannot authorize history without the current record source");
@@ -92,10 +97,12 @@ export function feedbackAgent(config: AgentConfig, transport: Transport) {
         const queryFields = historyQuery
           ? [historyQuery.text, historyQuery.timeBasis, ...(historyQuery.answerFields ? [historyQuery.answerFields] : [])]
           : [];
+        const reviewFields = weightReview ? [["health.weight", weightReview.sourceVersion]] : [];
         const signature = createHmac("sha256", signingKey)
-          .update(JSON.stringify([tenantId, scope.owner_id, sessionId, key, entityId, sourceId, sourceGroupId, ...queryFields]), "utf8")
+          .update(JSON.stringify([tenantId, scope.owner_id, sessionId, key, entityId, sourceId, sourceGroupId, ...queryFields, ...reviewFields]), "utf8")
           .digest("hex");
-        metadata.diandiHistory = { entityId, sourceId, sourceGroupId, signature, ...(historyQuery ? { historyQuery } : {}) };
+        metadata.diandiHistory = { entityId, sourceId, sourceGroupId, signature,
+          ...(historyQuery ? { historyQuery } : {}), ...(weightReview ? { weightReview } : {}) };
       }
       const response = await request(scope, `/v1/sessions/${sessionId}/turns`, z.object({ turn }), 202, {
         input: [{ type: "text", text: JSON.stringify(facts) }], metadata,

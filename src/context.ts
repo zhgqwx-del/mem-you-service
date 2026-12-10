@@ -7,12 +7,12 @@ import { readReady } from "./evidence.ts";
 import { planHydrationQuery } from "./hydration-query.ts";
 import { parseHydrationCalendarDate } from "./hydration-time-query.ts";
 import { assertConsumerContext } from "./lifecycle-consumers.ts";
-import { ApiError, fingerprint, hash, missing, unsupported, type PrepareRequest, type ValidateRequest } from "./protocol.ts";
+import { ApiError, fingerprint, hash, isRecordDomain, missing, unsupported,
+  type PrepareRequest, type RecordDomain, type ValidateRequest } from "./protocol.ts";
 import type { StoredSource } from "./sources.ts";
 
 const ttlMs = 5 * 60 * 1_000;
 const purpose = "respond_to_record";
-const domains = ["hydration"];
 type RankedChannel = "lexical" | "structured";
 type Recall = ReturnType<typeof planHydrationQuery> & { date?: string };
 
@@ -30,6 +30,7 @@ type Snapshot = {
   external_barriers_satisfied: NonNullable<NonNullable<PrepareRequest["read_after"]>["external_barriers"]>;
 };
 type Metadata = {
+  domain?: RecordDomain;
   time_basis: PrepareRequest["time_basis"];
   snapshot_at: string;
   requested_tokens: number;
@@ -50,12 +51,19 @@ type Bundle = {
 
 type Selection = {
   entityId: string;
+  domain: RecordDomain;
   timeBasis?: PrepareRequest["time_basis"];
   exclude?: PrepareRequest["current_input"];
   ids?: string[];
   recall?: Recall;
   limit: number;
 };
+
+const formalSource = {
+  hydration: `s.domains=ARRAY['hydration']::text[] AND r.document#>>'{content,structured,schema_id}'='hydration.beverage'
+    AND r.document#>>'{content,structured,data,beverage_kind}'='water'`,
+  "health.weight": `s.domains=ARRAY['health.weight']::text[] AND r.document#>>'{content,structured,schema_id}'='health.weight'`,
+} satisfies Record<RecordDomain, string>;
 
 // Match the named calendar day in the source's timezone. The request does not
 // supply a timezone from which to construct one global UTC interval.
@@ -93,10 +101,8 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
            WHERE strpos(lower(normalize(r.document#>>'{content,text}', NFKC)), term) > 0)
        ) score` : ""}
        WHERE (s.tenant_id,s.owner_id)=($1,$2) AND s.entity_id=$3
-         AND s.kind='external_record' AND s.domains=ARRAY['hydration']::text[] AND b.stream_id=ANY($4::text[])
+         AND s.kind='external_record' AND (${formalSource[selection.domain]}) AND b.stream_id=ANY($4::text[])
          AND r.document->>'lifecycle'='active' AND r.document->>'authority_kind'='external_committed'
-         AND r.document#>>'{content,structured,schema_id}'='hydration.beverage'
-         AND r.document#>>'{content,structured,data,beverage_kind}'='water'
          AND e.health<>'quarantined'
          AND ($5::text IS NULL OR s.source_id<>$5) AND ($6::text IS NULL OR s.group_id<>$6)
          AND ($7::text[] IS NULL OR s.source_id=ANY($7))
@@ -148,10 +154,12 @@ function expired(bundle: Bundle): boolean {
 }
 
 async function currentSources(client: PoolClient, grant: Grant, bundle: Bundle): Promise<Source[] | undefined> {
+  // Existing drinking bundles predate the domain marker.
+  const domain = bundle.metadata.domain ?? "hydration";
   if (bundle.lifecycle_invalidated || bundle.snapshot.policy_epoch !== Number(grant.policy_epoch)
-    || !grant.entities.includes(bundle.entity_id) || !grant.domains.includes("hydration")) return undefined;
+    || !grant.entities.includes(bundle.entity_id) || !isRecordDomain(domain) || !grant.domains.includes(domain)) return undefined;
   const refs = bundle.snapshot.dependencies;
-  const visible = await sources(client, grant, { entityId: bundle.entity_id, ids: refs.map(ref => ref.id), limit: refs.length });
+  const visible = await sources(client, grant, { entityId: bundle.entity_id, domain, ids: refs.map(ref => ref.id), limit: refs.length });
   const byId = new Map(visible.map(source => [source.source_id, source]));
   const ordered: Source[] = [];
   for (const ref of refs) {
@@ -211,9 +219,11 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
   if (!lifecycle && request.consumer_id) throw unsupported();
   return withFreshness(database, request.deadline_ms, false, async client => {
     const grant = await contextGrant(client, auth, expectedScope, true);
+    const { domains, reference_source } = request;
+    const [domain] = domains;
     checkScope(grant, { entity_id: request.about_entity_id, domains });
     await lockOwner(client, grant);
-    const consumer = lifecycle ? await assertConsumerContext(client, grant, request.consumer_id, request.turn_ref.session_id) : undefined;
+    const consumer = lifecycle ? await assertConsumerContext(client, grant, request.consumer_id, request.turn_ref.session_id, domain) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
 
     const scope = [...scopeValues(grant), grant.grant_id];
@@ -238,11 +248,19 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
     }
 
     const text = request.current_input.text;
-    const recall = { ...planHydrationQuery(text), date: parseHydrationCalendarDate(text) };
-    const channel = recall.suppressHistory ? undefined : recall.date || recall.amountsMl.length > 0 ? "structured"
-      : recall.lexical.length > 0 ? "lexical" : undefined;
-    const candidates = recall.suppressHistory ? [] : await sources(client, grant, { entityId: request.about_entity_id,
-      timeBasis: request.time_basis, exclude: request.current_input, recall, limit: request.max_items + 1 });
+    const recall = domain === "hydration" ? { ...planHydrationQuery(text), date: parseHydrationCalendarDate(text) } : undefined;
+    const channel = recall?.suppressHistory ? undefined : reference_source || recall?.date || (recall?.amountsMl.length ?? 0) > 0 ? "structured"
+      : (recall?.lexical.length ?? 0) > 0 ? "lexical" : undefined;
+    const candidates = recall?.suppressHistory ? [] : await sources(client, grant, { entityId: request.about_entity_id, domain,
+      timeBasis: request.time_basis, exclude: request.current_input, recall, limit: request.max_items + 1,
+      ids: reference_source ? [reference_source.source_id] : undefined });
+    if (reference_source) {
+      const [target] = candidates;
+      if (!target) throw missing();
+      if (Number(target.head_version) !== reference_source.source_version) {
+        throw new ApiError(409, "STALE_REFERENCE", "The requested source version is not current.");
+      }
+    }
     const visible = candidates.slice(0, request.max_items);
     let truncated = visible.length < candidates.length;
     let body = bundleBody(visible, truncated, channel);
@@ -259,7 +277,8 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
       bundle_id: randomUUID(), entity_id: request.about_entity_id, request_hash: requestHash,
       bundle_hash: `sha256:${hash(body.canonical_injection)}`, expires_at: new Date(now.getTime() + ttlMs),
       consumer_id: consumer?.consumer_id ?? null, lifecycle_invalidated: false,
-      metadata: { time_basis: request.time_basis, snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated, channel },
+      metadata: { ...(domain === "hydration" ? {} : { domain }), time_basis: request.time_basis,
+        snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated, channel },
       snapshot: {
         policy_epoch: Number(grant.policy_epoch),
         visibility_generation: Math.max(0, ...visible.map(source => source.generation)),
@@ -289,7 +308,8 @@ export function validateContext(database: Pool, auth: Credential, request: Valid
     const results: Array<Record<string, unknown>> = [];
     for (const bundle_id of request.bundle_ids) {
       const bundle = indexed.get(bundle_id);
-      if (!bundle || bundle.consumer_id !== (consumer?.consumer_id ?? null)) results.push({ bundle_id, status: "unavailable" });
+      if (!bundle || bundle.consumer_id !== (consumer?.consumer_id ?? null)
+        || (consumer && consumer.domain !== (bundle.metadata.domain ?? "hydration"))) results.push({ bundle_id, status: "unavailable" });
       else if (expired(bundle)) results.push({ bundle_id, status: "expired", replacement_action: "prepare_new_bundle" });
       else if (!(await currentSources(client, grant, bundle))) results.push({ bundle_id, status: "invalidated",
         reason_codes: ["dependency_changed"], requires_context_reset: true, replacement_action: "prepare_new_bundle" });

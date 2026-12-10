@@ -71,8 +71,9 @@ async function project(client: PoolClient, grant: Grant, request: EvidenceReques
       results.push({ ref, status: "PROJECTION_NOT_ALLOWED" });
       continue;
     }
+    const { data } = structured;
     const content = request.projection === "structured" ? { structured }
-      : { text: `${structured.data.value} ml (${structured.data.beverage_kind})` };
+      : { text: "beverage_kind" in data ? `${data.value} ml (${data.beverage_kind})` : `${data.value} kg` };
     results.push({
       ref: { kind: "source", id: ref.id, version }, status: "ok", content,
       authority_kind: current.document.authority_kind, truncated: false,
@@ -89,7 +90,7 @@ export async function readEvidence(database: Pool, auth: Credential, request: Ev
     const result = await transaction(database, async (client) => {
       const grant = await authorize(client, auth, "evidence.read");
       if (lifecycle && grant.actions.includes("consumer.manage")) {
-        throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Use the registered hydration context for this reader.");
+        throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Use the registered context for this reader.");
       }
       if (!(await readReady(client, grant, request.read_after))) return undefined;
       return project(client, grant, request);

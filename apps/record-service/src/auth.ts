@@ -58,9 +58,9 @@ export async function currentScope(client: PoolClient, identity: Identity): Prom
   return accountScope(rows);
 }
 
-export function authorizeObject<T extends ScopedObject>(scope: Scope, row: T | undefined): T {
+export function authorizeObject<T extends ScopedObject>(scope: Scope, row: T | undefined, domain = "hydration"): T {
   if (!row || row.tenant_id !== scope.tenant_id || row.owner_id !== scope.owner_id
-    || row.subject_id !== scope.self_subject_id || row.domain !== "hydration") throw notFound();
+    || row.subject_id !== scope.self_subject_id || row.domain !== domain) throw notFound();
   return row;
 }
 

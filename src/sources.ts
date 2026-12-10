@@ -5,7 +5,7 @@ import {
   type Credential, type Descriptor, type Grant, type Scope,
 } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, fingerprint, missing, unsupported, type InputSelector, type SourceDocument } from "./protocol.ts";
+import { ApiError, fingerprint, isRecordDomain, missing, unsupported, type InputSelector, type SourceDocument } from "./protocol.ts";
 
 export type FaultPoint = "beforeSyncCommit" | "afterSyncCommit" | "afterReceiveCommit" | "beforeApplyCommit" | "afterApplyCommit"
   | "afterLifecycleIntent";
@@ -33,7 +33,8 @@ export function verifySourceGrant(grant: Grant, input: SourceDocument): Descript
     ? grant.caller_type === "trusted_adapter" && input.authority_kind === "user_reported"
     : grant.caller_type === "trusted_importer" && input.authority_kind === "external_committed";
   if (!allowed) throw new ApiError(403, "AUTHORITY_ESCALATION_DENIED", "The registered caller cannot assert this authority.");
-  if (input.domains.length !== 1 || input.domains[0] !== "hydration") throw unsupported();
+  if (input.domains.length !== 1 || !isRecordDomain(input.domains[0])
+    || (input.domains[0] === "health.weight" && input.mode !== "ordered_import")) throw unsupported();
   return descriptor;
 }
 

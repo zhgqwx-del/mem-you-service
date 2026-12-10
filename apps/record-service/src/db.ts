@@ -5,9 +5,10 @@ import { connectDatabase, transaction } from "../../../src/db.ts";
 
 const schema = "record_data";
 const migration = new URL("../db/migrations/001_records.sql", import.meta.url);
-const feedbackMigrations = [
+const incrementalMigrations = [
   { version: 2, file: new URL("../db/migrations/002_feedback.sql", import.meta.url) },
   { version: 3, file: new URL("../db/migrations/003_feedback_history_query.sql", import.meta.url) },
+  { version: 4, file: new URL("../db/migrations/004_weight_records.sql", import.meta.url) },
 ];
 export const connectRecordDatabase = (url: string) => connectDatabase(url, schema);
 
@@ -20,7 +21,7 @@ async function migrationBytes(database: Pool) {
 
 export async function migrateRecordDatabase(database: Pool) {
   const { sql, checksum } = await migrationBytes(database);
-  const migrations = await Promise.all(feedbackMigrations.map(async ({ version, file }) => {
+  const migrations = await Promise.all(incrementalMigrations.map(async ({ version, file }) => {
     const sql = await readFile(file, "utf8");
     return { version, sql, checksum: createHash("sha256").update(sql).digest("hex") };
   }));
@@ -63,7 +64,7 @@ if (import.meta.main) {
   try {
     database = connectRecordDatabase(process.env.RECORD_DATABASE_URL ?? "");
     await migrateRecordDatabase(database);
-    process.stdout.write("RecordService migrations 001 through 003 verified\n");
+    process.stdout.write("RecordService migrations 001 through 004 verified\n");
   } catch {
     process.stderr.write("RecordService migration failed. Verify the PostgreSQL 17 database and migration role.\n");
     process.exitCode = 1;

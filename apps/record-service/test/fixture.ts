@@ -75,7 +75,7 @@ function quote(name: string) {
 type FixtureAccounts = { a: string; b: string };
 
 export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: FixtureAccounts,
-  lifecycle?: { agentId: string; cleanup: FixtureAccounts }) {
+  lifecycle?: { agentId: string; cleanup: FixtureAccounts; domains?: string[] }) {
   const base = fixtureTarget();
   const admin = new pg.Pool({ connectionString: base.toString(), connectionTimeoutMillis: 2_000 });
   const suffix = randomBytes(6).toString("hex");
@@ -144,6 +144,10 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     GRANT UPDATE (last_sequence) ON record_streams TO ${api.name};
     GRANT SELECT ON schema_migrations, record_outbox TO ${worker.name};
     GRANT UPDATE (memory_operation_id, applied_at) ON record_outbox TO ${worker.name}`);
+  if (lifecycle?.domains?.includes("health.weight")) {
+    await productOwner.query(`GRANT UPDATE (document) ON records TO ${api.name};
+      GRANT SELECT (applied_at) ON record_outbox TO ${api.name}`);
+  }
   await memoryOwner.query(`GRANT USAGE ON SCHEMA memory_data TO ${mem.name}, ${ma.name};
     GRANT SELECT ON ALL TABLES IN SCHEMA memory_data TO ${mem.name}, ${ma.name};
     GRANT INSERT, UPDATE ON ALL TABLES IN SCHEMA memory_data TO ${mem.name};
@@ -178,7 +182,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
       const hash = createHash("sha256").update(token).digest("hex");
       await memoryOwner.query(`INSERT INTO grants (token_hash,tenant_id,owner_id,grant_id,agent_id,caller_type,policy_epoch,actions,entities,domains,streams)
         VALUES ($1,$2,$3,$4,$5,$6,1,$7,$8,$9,$10)`, [hash, account.tenant_id, account.owner_id, hash.slice(0, 16), lifecycle?.agentId ?? "ac08-agent", caller,
-        actions, [account.self_subject_id], ["hydration"], [account.stream]]);
+        actions, [account.self_subject_id], lifecycle?.domains ?? ["hydration"], [account.stream]]);
     }
     if (lifecycle && controls) {
       for (const [token, actions] of [[controls.access, ["access.manage"]],

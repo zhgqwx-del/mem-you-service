@@ -27,7 +27,8 @@ export async function transaction<T>(database: Pool, use: (client: PoolClient) =
   }
 }
 
-const migrations = ["001_sources.sql", "002_hydration_context.sql", "003_hydration_memory_cas.sql", "004_hydration_lifecycle.sql"];
+const migrations = ["001_sources.sql", "002_hydration_context.sql", "003_hydration_memory_cas.sql", "004_hydration_lifecycle.sql",
+  "005_consumer_record_domain.sql"];
 type Migration = { version: number; checksum: string; sql: string };
 
 async function migrationFiles(): Promise<Migration[]> {
@@ -87,7 +88,7 @@ if (import.meta.main) {
   const database = connectDatabase(process.env.MEMORY_DATABASE_URL ?? "", schema);
   try {
     await migrateDatabase(database, schema);
-    process.stdout.write("Memory migrations 001-004 verified\n");
+    process.stdout.write("Memory migrations 001-005 verified\n");
   } finally {
     await database.end();
   }

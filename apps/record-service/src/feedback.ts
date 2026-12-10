@@ -4,9 +4,11 @@ import { transaction } from "../../../src/db.ts";
 import { parseHydrationCalendarDate } from "../../../src/hydration-time-query.ts";
 import { createVerifier, currentScope, type Scope } from "./auth.ts";
 import { feedbackAgent, historyQuerySchema, outcomeSchema, serviceOrigin,
-  type AgentConfig, type HistoryQuery, type Transport } from "./feedback-agent.ts";
+  type AgentConfig, type HistoryQuery, type SourceReference, type Transport, type WeightReview } from "./feedback-agent.ts";
 import { historyAnswerContext } from "./history-answer.ts";
-import { fingerprint, invalid, keySchema, notFound, parseKey, parseOperation, RecordError, type RecordInput } from "./protocol.ts";
+import { fingerprint, invalid, keySchema, notFound, parseKey, parseOperation, RecordError, type RecordInput,
+  type WeightReviewRequest } from "./protocol.ts";
+import { readWeightReview } from "./records.ts";
 
 const operationPath = "/v1/record-operations";
 const receiptSchema = z.object({
@@ -25,12 +27,15 @@ type Outcome = z.infer<typeof outcomeSchema>;
 type StoredOutcome = z.infer<typeof storedOutcome>;
 type Phase = "ready" | "creating_session" | "session_ready" | "posting_turn" | "turn_known" | "finished";
 type Submission = { input: RecordInput; requested: boolean; historyQuery?: string };
+type Dispatch = { facts: object; source?: SourceReference; query?: HistoryQuery; weightReview?: WeightReview };
 type Binding = {
   subject_id: string;
   requested: boolean;
   request_hash: string;
   history_query_hash: string | null;
   operation_id: string | null;
+  review_record_id: string | null;
+  review_record_version: string | null;
   phase: Phase;
   session_id: string | null;
   turn_id: string | null;
@@ -103,12 +108,16 @@ export function createRecordFeedback(options: {
     [...values, from, to, result.sessionId ?? null, result.turnId ?? null, result.outcome ?? null])).rows[0];
   }
 
-  async function currentSource(scope: Scope, receipt: Receipt) {
+  async function currentSource(scope: Scope, receipt: Receipt, requireApplied = false) {
     const { rows } = await database.query(`SELECT document->>'source_id' AS "sourceId", document->>'source_group_id' AS "sourceGroupId"
       FROM record_outbox WHERE record_id=$1 AND tenant_id=$2 AND owner_id=$3
         AND document->>'about_entity_id'=$4 AND document->>'source_kind'='external_record'
         AND document->'external_record_ref'->>'record_id'=$1
-        AND document->'external_record_ref'->>'external_version'=$5`,
+        AND document->'external_record_ref'->>'external_version'=$5${requireApplied ? `
+          AND applied_at IS NOT NULL AND EXISTS (SELECT 1 FROM records AS current_record
+            WHERE current_record.record_id=$1 AND current_record.tenant_id=$2 AND current_record.owner_id=$3
+              AND current_record.subject_id=$4 AND current_record.domain='health.weight'
+              AND current_record.document->>'record_version'=$5)` : ""}`,
     [receipt.record_id, scope.tenant_id, scope.owner_id, scope.self_subject_id, String(receipt.record_version)]);
     if (rows.length === 1) {
       const source = sourceReference.safeParse(rows[0]);
@@ -116,14 +125,29 @@ export function createRecordFeedback(options: {
     }
   }
 
+  async function drinkDispatch(scope: Scope, receipt: Receipt, record: Drink, submission: Submission): Promise<Dispatch | undefined> {
+    const source = options.agent.historySigningKey ? await currentSource(scope, receipt).catch(() => undefined) : undefined;
+    if (options.agent.historySigningKey && !source) return undefined;
+    const { record_id, record_version, ...facts } = record;
+    const text = submission.historyQuery;
+    const historicalAnswer = historyAnswerContext(text);
+    const query: HistoryQuery | undefined = text === undefined ? undefined : {
+      text, timeBasis: parseHydrationCalendarDate(text) ? "occurred" : "recorded_at",
+      ...(historicalAnswer ? { answerFields: historicalAnswer.history_answer_fields } : {}),
+    };
+    const saved = { status: receipt.status, record_version };
+    const modelInput = historicalAnswer
+      ? { intent: "requested", receipt: saved, ...historicalAnswer }
+      : { intent: "requested", record: facts, receipt: saved };
+    return { facts: modelInput, source, query };
+  }
+
   async function progress(scope: Scope, values: readonly string[], row: Binding,
-    receipt: Receipt, record: Drink, submission?: Submission): Promise<Feedback> {
+    feedbackKey: string, dispatch?: () => Promise<Dispatch | undefined>): Promise<Feedback> {
     if (!row.requested) return { status: "skipped" };
     const pending = () => ({ status: "pending" as const, sessionId: row.session_id, turnId: row.turn_id });
     if (scope.tenant_id !== options.agent.tenantId) return pending();
-    const feedbackKey = "diandi-feedback-" + fingerprint([scope.tenant_id, scope.owner_id, receipt.operation_id]);
-
-    if (row.phase === "ready" && submission) {
+    if (row.phase === "ready" && dispatch) {
       const claim = await advance(values, "ready", "creating_session");
       if (!claim) return pending();
       const sessionId = await agent.create(scope);
@@ -133,24 +157,13 @@ export function createRecordFeedback(options: {
 
     const sessionId = row.session_id;
     if (!sessionId) return pending();
-    if (row.phase === "session_ready" && submission) {
-      const source = options.agent.historySigningKey ? await currentSource(scope, receipt).catch(() => undefined) : undefined;
-      if (options.agent.historySigningKey && !source) return pending();
+    if (row.phase === "session_ready" && dispatch) {
+      const input = await dispatch();
+      if (!input) return pending();
       const claim = await advance(values, "session_ready", "posting_turn");
       if (!claim) return pending();
       row = claim;
-      const { record_id, record_version, ...facts } = record;
-      const text = submission.historyQuery;
-      const historicalAnswer = historyAnswerContext(text);
-      const query: HistoryQuery | undefined = text === undefined ? undefined : {
-        text, timeBasis: parseHydrationCalendarDate(text) ? "occurred" : "recorded_at",
-        ...(historicalAnswer ? { answerFields: historicalAnswer.history_answer_fields } : {}),
-      };
-      const saved = { status: receipt.status, record_version };
-      const modelInput = historicalAnswer
-        ? { intent: "requested", receipt: saved, ...historicalAnswer }
-        : { intent: "requested", record: facts, receipt: saved };
-      const turnId = await agent.submit(scope, sessionId, feedbackKey, modelInput, source, query);
+      const turnId = await agent.submit(scope, sessionId, feedbackKey, input.facts, input.source, input.query, input.weightReview);
       if (turnId) row = (await advance(values, "posting_turn", "turn_known", { turnId })) ?? row;
     }
 
@@ -196,6 +209,7 @@ export function createRecordFeedback(options: {
       }
       const row = (await client.query<Binding>(`SELECT * FROM record_feedback WHERE ${selectors}`, values)).rows[0];
       if (!row || row.subject_id !== scope.self_subject_id) throw notFound();
+      if (row.review_record_id !== null) throw submission ? conflict() : notFound();
       if (submission && (row.request_hash !== hash || row.requested !== submission.requested || row.history_query_hash !== queryHash)) {
         throw conflict();
       }
@@ -218,8 +232,60 @@ export function createRecordFeedback(options: {
       RETURNING *`,
     [...values, scope.self_subject_id, receipt.operation_id])).rows[0];
     if (!binding) throw unavailable();
-    const feedback = await progress(scope, values, binding, receipt, record, submission);
+    const feedbackKey = "diandi-feedback-" + fingerprint([scope.tenant_id, scope.owner_id, receipt.operation_id]);
+    const feedback = await progress(scope, values, binding, feedbackKey,
+      submission ? () => drinkDispatch(scope, receipt, record, submission) : undefined);
     return { receipt, record, feedback };
+  }
+
+  async function executeWeight(authorization: string, key: string, submission?: WeightReviewRequest) {
+    if (!options.agent.historySigningKey) throw notFound();
+    const identity = await verify(authorization);
+    const { scope, values, row, target, record, receipt } = await transaction(database, async client => {
+      const scope = await currentScope(client, identity);
+      const values = [scope.tenant_id, scope.owner_id, key];
+      const readBinding = async () => (await client.query<Binding>(`SELECT * FROM record_feedback WHERE ${selectors}`, values)).rows[0];
+      let row = await readBinding();
+      if (row && row.subject_id !== scope.self_subject_id) throw notFound();
+      if (row && submission && (row.review_record_id !== submission.record_id || Number(row.review_record_version) !== submission.record_version)) {
+        throw conflict();
+      }
+      const target = submission ?? (row?.review_record_id
+        ? { record_id: row.review_record_id, record_version: Number(row.review_record_version) } : undefined);
+      if (!target) throw notFound();
+      const { record, receipt } = await readWeightReview(client, scope, target);
+      if (!row) {
+        if (record.record_version !== target.record_version) {
+          throw new RecordError(409, "RECORD_VERSION_CONFLICT", "The record version has changed.");
+        }
+        await client.query(`INSERT INTO record_feedback (tenant_id,owner_id,client_operation_id,subject_id,request_hash,requested,
+          operation_id,review_record_id,review_record_version) VALUES ($1,$2,$3,$4,$5,true,$6,$7,$8)
+          ON CONFLICT (tenant_id,owner_id,client_operation_id) DO NOTHING`,
+        [...values, scope.self_subject_id, fingerprint(target), receipt.operation_id, target.record_id, target.record_version]);
+        row = await readBinding();
+      }
+      if (!row || row.subject_id !== scope.self_subject_id) throw notFound();
+      if (row.review_record_id !== target.record_id || Number(row.review_record_version) !== target.record_version
+        || row.operation_id !== receipt.operation_id || row.request_hash !== fingerprint(target)) throw conflict();
+      return { scope, values, row, target, record, receipt };
+    });
+    const stale = (): Feedback => row.session_id && row.turn_id
+      ? { status: "failed", sessionId: row.session_id, turnId: row.turn_id }
+      : { status: "pending", sessionId: row.session_id, turnId: row.turn_id };
+    if (record.record_version !== target.record_version) return { receipt, record, feedback: stale() };
+
+    const source = submission ? await currentSource(scope, receipt, true) : undefined;
+    const feedbackKey = "diandi-feedback-" + fingerprint(["health.weight", scope.tenant_id, scope.owner_id, key]);
+    const feedback = await progress(scope, values, row, feedbackKey, source ? async () => ({
+      facts: { intent: "review_weight", receipt: { status: receipt.status, record_version: receipt.record_version } },
+      source, weightReview: { sourceVersion: receipt.record_version },
+    }) : undefined);
+    if (feedback.status !== "completed") return { receipt, record, feedback };
+
+    // A correction can take effect before its new outbox event invalidates the Memory bundle.
+    const latest = await transaction(database, async client => readWeightReview(client, await currentScope(client, identity), target), true);
+    return latest.record.record_version === target.record_version ? { receipt, record: latest.record, feedback }
+      : { receipt, record: latest.record, feedback: stale() };
   }
 
   return {
@@ -233,6 +299,12 @@ export function createRecordFeedback(options: {
     },
     read(authorization: string, clientOperationId: string) {
       return execute(authorization, parseKey(clientOperationId));
+    },
+    submitWeight(authorization: string, clientOperationId: string, target: WeightReviewRequest) {
+      return executeWeight(authorization, parseKey(clientOperationId), target);
+    },
+    readWeight(authorization: string, clientOperationId: string) {
+      return executeWeight(authorization, parseKey(clientOperationId));
     },
   };
 }

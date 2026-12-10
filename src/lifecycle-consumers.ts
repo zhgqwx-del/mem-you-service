@@ -3,14 +3,14 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { authorize, lockOwner, scopeValues, type Credential, type Grant, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, decode, fingerprint, id, invalid, missing } from "./protocol.ts";
+import { ApiError, decode, fingerprint, id, invalid, missing, type RecordDomain } from "./protocol.ts";
 
 type Action = "access.manage" | "changes.read" | "consumer.ack";
 type Client = Scope & { token_hash: string; agent_id: string; actions: string[] };
 export type Consumer = Scope & {
   consumer_id: string; grant_id: string; agent_id: string; session_id: string;
   cleanup_token_hash: string; request_hash: string; request_key: string;
-  entities: string[]; streams: string[]; initial_cursor: string; lease_expires_at: Date;
+  entities: string[]; streams: string[]; domain: RecordDomain; initial_cursor: string; lease_expires_at: Date;
   last_acked: string; delivered_through: string; last_seq: string; revoked: boolean;
 };
 export type Change = {
@@ -29,7 +29,7 @@ const names = ["before_turn", "before_model_step", "before_response", "clear_con
 const lease = z.number().int().min(30).max(300);
 const register = z.object({
   consumer_id: id, agent_id: id, session_id: id,
-  capability_profile: z.literal("local_hydration_lifecycle"),
+  capability_profile: z.enum(["local_hydration_lifecycle", "local_weight_lifecycle"]),
   capabilities: z.array(z.enum(names)).length(names.length),
   lease_seconds: lease.default(120),
   protocol_versions: z.object({ memory_api: z.tuple([z.literal("v1")]) }).strict(),
@@ -77,14 +77,15 @@ function describe(row: Consumer) {
 export async function registerConsumer(database: Pool, auth: Credential, key: string, payload: unknown, expected?: Scope) {
   const input = decode(register, payload);
   if (new Set(input.capabilities).size !== names.length || input.consumer_id !== input.session_id) {
-    throw invalid("The local hydration profile requires all capabilities and the stable session identifier.");
+    throw invalid("The local record profile requires all capabilities and the stable session identifier.");
   }
   const requestHash = fingerprint(input);
+  const domain = input.capability_profile === "local_weight_lifecycle" ? "health.weight" : "hydration";
   return transaction(database, async client => {
     const grant = await authorize(client, auth, "consumer.manage", true);
     agreeScope(grant, expected);
     if (grant.caller_type !== "trusted_adapter" || input.agent_id !== grant.agent_id || !grant.actions.includes("context.read")
-      || !grant.domains.includes("hydration") || !grant.entities.length || !grant.streams.length) throw missing();
+      || !grant.domains.includes(domain) || !grant.entities.length || !grant.streams.length) throw missing();
     await lockOwner(client, grant);
     const scope = scopeValues(grant);
     const cleanup = (await client.query<{ token_hash: string }>(`SELECT c.token_hash FROM lifecycle_service_clients c
@@ -96,28 +97,29 @@ export async function registerConsumer(database: Pool, auth: Credential, key: st
     if (current) {
       if (current.grant_id !== grant.grant_id || current.agent_id !== input.agent_id
         || current.cleanup_token_hash !== cleanup[0]!.token_hash || current.session_id !== input.session_id
-        || current.request_key !== key || current.request_hash !== requestHash) {
+        || current.domain !== domain || current.request_key !== key || current.request_hash !== requestHash) {
         throw new ApiError(409, "CONSUMER_BINDING_CONFLICT", "The consumer is already bound.");
       }
     } else {
       current = (await client.query<Consumer>(`INSERT INTO lifecycle_consumers
           (tenant_id,owner_id,consumer_id,grant_id,agent_id,session_id,cleanup_token_hash,request_hash,request_key,
-           entities,streams,initial_cursor,lease_expires_at)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,clock_timestamp()+make_interval(secs=>$13))
+           entities,streams,domain,initial_cursor,lease_expires_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,clock_timestamp()+make_interval(secs=>$14))
           RETURNING *`,
       [...scope, input.consumer_id, grant.grant_id, grant.agent_id, input.session_id, cleanup[0]!.token_hash,
-        requestHash, key, grant.entities, grant.streams, randomUUID(), input.lease_seconds])).rows[0]!;
+        requestHash, key, grant.entities, grant.streams, domain, randomUUID(), input.lease_seconds])).rows[0]!;
     }
     return { ...describe(current), initial_cursor: current.initial_cursor };
   });
 }
 
-export async function assertConsumerContext(client: PoolClient, grant: Grant, id: string | undefined, sessionId?: string) {
+export async function assertConsumerContext(client: PoolClient, grant: Grant, id: string | undefined,
+  sessionId?: string, domain?: RecordDomain) {
   if (id === undefined && !grant.actions.includes("consumer.manage")) return;
   if (!id) throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Supply the registered consumer.");
   const consumer = await findConsumer(client, grant, id);
   if (!consumer || consumer.grant_id !== grant.grant_id || consumer.agent_id !== grant.agent_id
-    || (sessionId !== undefined && consumer.session_id !== sessionId)) {
+    || (sessionId !== undefined && consumer.session_id !== sessionId) || (domain !== undefined && consumer.domain !== domain)) {
     throw new ApiError(403, "CONSUMER_BINDING_MISMATCH", "The consumer is not bound to this context.");
   }
   if (describe(consumer).state !== "ACTIVE") {

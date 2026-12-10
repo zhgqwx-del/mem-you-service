@@ -390,6 +390,7 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 | `about_entity_id` | ID | 必填 |
 | `current_input` | `{text?:string,source_id?:ID,source_group_id?:ID}` | 必填且text/source_id至少一项；text≤4KiB。提供的source/group默认及强制从历史候选排除；模型不能取消排除 |
 | `domains` | Domain[] | 可选，显式筛选最多8；缺省作用于grant允许且本purpose相关的全部注册域（可超过8），不能静默只取前8；显式空数组非法 |
+| `reference_source` | `{source_id:ID,source_version:Version}` | 本机体重回顾的可选精确来源选择器，仅供已登记 consumer 的可信适配器使用，受当前授权及输入排除约束 |
 | `time_range` | TimeRange | 可选；仅约束历史候选，不推断缺测日期 |
 | `time_basis` | enum `occurred` / `recorded_at` | 默认occurred；occurred按发生区间重叠，未知时间排除并返回gap；recorded_at按01定义的接收/记录时间，不代表发生时间 |
 | `read_after` | ReadAfter | 可选，见2.4；宿主有pending外部mutation时必须设置或停止受影响读 |
@@ -402,6 +403,8 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 计划通道由服务的固定查询策略按已发布release manifest、purpose及当前授权范围确定，不能由模型临时要求增加/移除以绕过严格模式。wire通道名称闭枚举为 `recent / lexical / vector / structured / profile_open_items`；未获权限或对当前purpose不适用的通道不进入计划，也不出现在missing_channels。
 
 本机饮水切片使用 `current_input.text` 中的明确历史线索选择 `lexical` 或 `structured`。词法查询匹配已有来源文本，明确量值与来源的正式毫升字段比较，指定日匹配本地日历日。排序前始终执行授权、来源现行状态及当前输入排除。匹配的来源仍按既有证据投影交付。符合条件的指定证据不存在时返回空结果，普通饮水反馈可继续使用 `recent`。明确退出本次历史使用的请求可以返回空结果，授权和一致性检查仍先执行。
+
+本机体重切片的域与 schema 同为 `health.weight`，正式导入的结构化字段为 `value`、`unit=kg` 和 `measurement_method`。有序更正沿用同一个来源、来源组及外部记录标识，版本变化后原 bundle 失效。授权回顾要求通过 `local_weight_lifecycle` 登记消费方，并可通过 `reference_source` 选择指定的当前体重来源。该字段只接受 `domains=["health.weight"]` 且已登记消费者的 `respond_to_record` 请求。服务先满足 `read_after` 新鲜度屏障，再核对来源授权与精确版本。如果来源不可见或由当前输入排除，返回 `404 NOT_FOUND_OR_NOT_VISIBLE`。已授权来源版本不一致时返回 `409 STALE_REFERENCE`。缺省使用 `recent` 通道。消费者与领域固定绑定，旧饮水注册沿用原领域。该切片的体重控制包含授权撤销与宿主清理。
 
 本次授权/用途内的必要约束先独立核对完整性，不受普通候选top-k/6项偏好或160候选cap静默截断。约束及最低元数据无法装入token_budget、max_items或32KiB时返回422 TOKEN_BUDGET_TOO_SMALL，details.limit_kind为token_budget/max_items/content_bytes，不发布可用bundle；约束适用性/当前性无法核验时返回503 FRESHNESS_UNAVAILABLE，到deadline为504 FRESHNESS_TIMEOUT，即使allow_safe_partial也不能丢约束后交付正文。
 

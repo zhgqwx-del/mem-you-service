@@ -10,12 +10,13 @@ import { createVerifier, currentScope } from "./auth.ts";
 import { connectRecordDatabase, verifyRecordDatabase } from "./db.ts";
 import { createRecordFeedback } from "./feedback.ts";
 import { historyQuerySchema, historySigningKeySchema, serviceOrigin } from "./feedback-agent.ts";
-import { invalid, keySchema, notFound, parseKey, parseOperation, readJson, RecordError } from "./protocol.ts";
+import { invalid, keySchema, notFound, parseKey, parseOperation, readJson, RecordError, weightReviewRequest } from "./protocol.ts";
 import { readOperation, readRecord, submit } from "./records.ts";
 
 const overrideHeaders = ["x-user-id", "x-owner-id", "x-tenant-id", "x-subject-id", "x-about-entity-id", "x-grant-id", "x-authority-kind"];
 const operationsPath = "/v1/record-operations";
 const drinkPath = /^\/v1\/drink-feedback\/([^/]+)$/;
+const weightPath = /^\/v1\/weight-feedback\/([^/]+)$/;
 const feedbackAgent = z.object({
   origin: z.string().transform(serviceOrigin), tenantId: keySchema, apiKey: z.string().min(7).max(512)
     .regex(/^[A-Za-z0-9._~-]+$/), id: keySchema, version: z.number().int().positive(),
@@ -51,6 +52,22 @@ async function handle(database: Pool, verify: ReturnType<typeof createVerifier>,
       if (request.method === "GET") {
         if (request.headers["transfer-encoding"] || (request.headers["content-length"] && request.headers["content-length"] !== "0")) throw invalid();
         json(response, 200, await feedback.read(authorization!, key));
+        return;
+      }
+      throw notFound();
+    }
+    const weight = weightPath.exec(url.pathname);
+    if (weight && feedback && !url.search) {
+      const key = parseKey(weight[1]);
+      if (request.method === "POST") {
+        const input = weightReviewRequest.safeParse(await readJson(request));
+        if (!input.success) throw invalid();
+        json(response, 200, await feedback.submitWeight(authorization!, key, input.data));
+        return;
+      }
+      if (request.method === "GET") {
+        if (request.headers["transfer-encoding"] || (request.headers["content-length"] && request.headers["content-length"] !== "0")) throw invalid();
+        json(response, 200, await feedback.readWeight(authorization!, key));
         return;
       }
       throw notFound();
@@ -105,7 +122,7 @@ if (import.meta.main) {
       throw new Error("Hydration history is only available for local development");
     }
     await verifyRecordDatabase(database);
-    if (agent) await database.query("SELECT history_query_hash FROM record_feedback LIMIT 0");
+    if (agent) await database.query("SELECT history_query_hash,review_record_id,review_record_version FROM record_feedback LIMIT 0");
     if (agent?.historySigningKey) await database.query("SELECT record_id,tenant_id,owner_id,document FROM record_outbox LIMIT 0");
     const pool = database;
     let feedback: ReturnType<typeof createRecordFeedback> | undefined;

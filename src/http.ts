@@ -213,7 +213,7 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       await transaction(database, (client) => authorize(client, auth, "service.discover"), true);
       json(response, 200, requestId, journal ? { ...capabilities,
         features: [...capabilities.features, "forget", "changes", "consumer_ack"],
-        consumer_profiles: ["local_hydration_lifecycle"] } : capabilities);
+        consumer_profiles: ["local_hydration_lifecycle", "local_weight_lifecycle"] } : capabilities);
       return;
     }
     if ((request.method === "POST" && (disabledPosts.has(path) || disabledOperation.test(path)))

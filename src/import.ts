@@ -170,7 +170,10 @@ async function applySource(client: PoolClient, stream: Stream, entry: Inbox): Pr
   const current = await head(client, stream, input.source_id);
   if (binding) {
     if (!current || current.head_version !== binding.source_version || current.kind !== "external_record"
-      || current.group_id !== input.source_group_id || current.entity_id !== input.about_entity_id) throw eventConflict();
+      || current.group_id !== input.source_group_id || current.entity_id !== input.about_entity_id
+      || current.domains.length !== input.domains.length || !current.domains.every(domain => input.domains.includes(domain))) {
+      throw eventConflict();
+    }
     const reusedVersion = (await client.query(`SELECT 1 FROM source_revisions
       WHERE (tenant_id,owner_id,source_id)=($1,$2,$3) AND document#>>'{external_record_ref,external_version}'=$4`,
     [...scopeValues(stream), input.source_id, external.external_version])).rowCount;
