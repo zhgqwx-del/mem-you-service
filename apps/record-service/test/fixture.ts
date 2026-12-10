@@ -73,9 +73,10 @@ function quote(name: string) {
 }
 
 type FixtureAccounts = { a: string; b: string };
+type NativeChatFixture = { sourceSystemId: string; agentId: string; token: string; reader: string };
 
 export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: FixtureAccounts,
-  lifecycle?: { agentId: string; cleanup: FixtureAccounts; domains?: string[] }) {
+  lifecycle?: { agentId: string; cleanup: FixtureAccounts; domains?: string[] }, nativeChat?: NativeChatFixture) {
   const base = fixtureTarget();
   const admin = new pg.Pool({ connectionString: base.toString(), connectionTimeoutMillis: 2_000 });
   const suffix = randomBytes(6).toString("hex");
@@ -193,6 +194,17 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
       }
     }
   }
+  if (nativeChat) {
+    for (const [token, grantId, actions] of [[nativeChat.token, "fixture-native-writer", ["source.write"]],
+      [nativeChat.reader, "fixture-native-reader", ["evidence.read", "context.read"]]] as const) {
+      await memoryOwner.query(`INSERT INTO grants (token_hash,tenant_id,owner_id,grant_id,agent_id,caller_type,policy_epoch,actions,entities,domains,streams)
+        VALUES ($1,$2,$3,$4,$5,'trusted_adapter',1,$6,$7,ARRAY['conversation.input'],ARRAY[]::text[])`,
+      [createHash("sha256").update(token).digest("hex"), alice.tenant_id, alice.owner_id, grantId,
+        nativeChat.agentId, actions, [alice.self_subject_id]]);
+    }
+    await memoryOwner.query(`INSERT INTO native_chat_registrations (tenant_id,owner_id,grant_id,source_system_id,entity_id)
+      VALUES ($1,$2,'fixture-native-writer',$3,$4)`, [alice.tenant_id, alice.owner_id, nativeChat.sourceSystemId, alice.self_subject_id]);
+  }
 
   const productApi = database(api.url, "record_data");
   const productAudit = database(ra.url, "record_data");
@@ -209,6 +221,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     const server = start(new URL(entry, import.meta.url), {
       MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
       ...(ledgerDir ? { MEMORY_CONTROL_LEDGER_DIR: ledgerDir } : {}),
+      ...(nativeChat ? { MEMORY_ENABLE_NATIVE_CHAT: "1" } : {}),
     }, /Memory D1 listening at (http:\/\/127\.0\.0\.1:\d+)/);
     servers.push(server);
     return server;

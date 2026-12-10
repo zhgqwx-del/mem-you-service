@@ -1,8 +1,10 @@
 # 跨电脑开发交接说明
 
-最近核对日期为 2026-11-29（America/Los_Angeles）。换电脑时按第 1–7 节上手，再将[接续 Prompt](continuation-prompt.md)发给新聊天。第 8 节起是按日期保留的核查与交付记录。后续以实际 checkout 和[现行合同](spec-v1/README.md)为准。
+最近核对日期为 2026-12-09（America/Los_Angeles）。换电脑时按第 1–7 节上手，再将[接续 Prompt](continuation-prompt.md)发给新聊天。第 8 节起是按日期保留的核查与交付记录。后续以实际 checkout 和[现行合同](spec-v1/README.md)为准。
 
 ## 1 当前到底交付了什么
+
+2026-12-09，Mono `DIANDI-011` 从 `DIANDI-010` 的本地 Memory 提交继续。本机实验在现有来源接口中注册可信聊天来源，按实际会话和消息绑定唯一计划，重送时复用原 operation。迁移 006 新增注册和身份绑定，实验默认关闭，证据接口不暴露原生正文。原生会话级删除、宿主副本清理和从旧备份恢复持续控制仍待实现。 [实验设计](../changes/012-native-chat-source-binding/design.md) · [验证记录](../changes/012-native-chat-source-binding/verification.md)
 
 2026-11-25，Mono `DIANDI-001` 工作树在 `mono/DIANDI-001 / 496dac7183f15ab4858b1a94db091dafd27868d1` 完成首个 D1 子集。已提供独立 HTTP 服务及显式迁移，隔离 PostgreSQL 17.12 上的 7 条场景全部通过。范围包括可信来源写入、同键回执、有序导入、取证屏障及重启恢复。完整 D1 和真实产品接入分别跟踪。 [D1 实施方案](../changes/001-first-slice/tasks.md) · [验收记录](../changes/001-first-slice/verification.md)
 

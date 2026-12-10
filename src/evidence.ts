@@ -2,7 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Pool, PoolClient } from "pg";
 import { authorize, canSee, scopeValues, type Credential, type Descriptor, type Grant } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, missing, type EvidenceRequest, type ReadAfter } from "./protocol.ts";
+import { ApiError, missing, NATIVE_CHAT_DOMAIN, type EvidenceRequest, type ReadAfter } from "./protocol.ts";
 import type { StoredSource } from "./sources.ts";
 
 type Current = Descriptor & { head_version: string; document: StoredSource };
@@ -12,9 +12,9 @@ async function visibleSource(client: PoolClient, grant: Grant, sourceId: string)
     `SELECT s.entity_id,s.domains,s.head_version,b.stream_id,r.document FROM sources s
       JOIN source_revisions r ON r.tenant_id=s.tenant_id AND r.owner_id=s.owner_id AND r.source_id=s.source_id AND r.version=s.head_version
       LEFT JOIN external_bindings b ON b.tenant_id=s.tenant_id AND b.owner_id=s.owner_id AND b.source_id=s.source_id
-      WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.source_id=$3 AND NOT EXISTS (
+      WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.source_id=$3 AND NOT ($4 = ANY(s.domains)) AND NOT EXISTS (
         SELECT 1 FROM lifecycle_erased_sources d WHERE (d.tenant_id,d.owner_id,d.source_id)=(s.tenant_id,s.owner_id,s.source_id))`,
-    [...scopeValues(grant), sourceId],
+    [...scopeValues(grant), sourceId, NATIVE_CHAT_DOMAIN],
   )).rows[0];
   return row && canSee(grant, row) ? row : undefined;
 }

@@ -131,10 +131,11 @@ export async function environment(t: TestContext, options: { lifecycle?: boolean
     return { receipts, events: records.listOutbox().map(({ event }) => event), records };
   }
 
-  async function start(options: { fault?: string; interval?: number; withoutLedger?: boolean } = {}) {
+  async function start(options: { fault?: string; interval?: number; withoutLedger?: boolean; enableNativeChat?: boolean } = {}) {
     const child = spawn(process.execPath, [fileURLToPath(new URL("./server-child.ts", import.meta.url))], {
       env: { ...process.env, MEMORY_DATABASE_URL: url, MEMORY_DB_SCHEMA: schema,
         MEMORY_CONTROL_LEDGER_DIR: options.withoutLedger ? undefined : ledger,
+        MEMORY_ENABLE_NATIVE_CHAT: options.enableNativeChat ? "1" : undefined,
         MEMORY_FIXTURE_FAULT: options.fault ?? "", MEMORY_FIXTURE_INTERVAL: String(options.interval ?? 15) },
       stdio: ["ignore", "ignore", "pipe", "ipc"],
     });

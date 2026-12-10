@@ -6,6 +6,7 @@ const memory = await startMemoryServer({
   database, port: Number(process.env.MEMORY_FIXTURE_PORT ?? "0"),
   workerIntervalMs: Number(process.env.MEMORY_FIXTURE_INTERVAL ?? "15"),
   controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR,
+  enableNativeChat: process.env.MEMORY_ENABLE_NATIVE_CHAT === "1",
   fault(point) {
     if (point === process.env.MEMORY_FIXTURE_FAULT) process.kill(process.pid, "SIGKILL");
   },

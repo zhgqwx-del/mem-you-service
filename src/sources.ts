@@ -5,7 +5,8 @@ import {
   type Credential, type Descriptor, type Grant, type Scope,
 } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, fingerprint, isRecordDomain, missing, unsupported, type InputSelector, type SourceDocument } from "./protocol.ts";
+import { ApiError, fingerprint, isRecordDomain, missing, NATIVE_CHAT_DOMAIN, unsupported,
+  type InputSelector, type SourceDocument } from "./protocol.ts";
 
 export type FaultPoint = "beforeSyncCommit" | "afterSyncCommit" | "afterReceiveCommit" | "beforeApplyCommit" | "afterApplyCommit"
   | "afterLifecycleIntent";
@@ -20,6 +21,8 @@ export type Operation = Descriptor & {
 export type StoredSource = SourceDocument & { recorded_at_basis?: "service_received" };
 type SourceHead = Descriptor & { kind: "user_input" | "external_record"; head_version: string; group_id: string };
 type Revision = { operation_id: string; request_hash: string; document: SourceDocument };
+type ChatOrigin = NonNullable<SourceDocument["origin_ref"]>;
+const sourceTombstoned = () => new ApiError(409, "SOURCE_TOMBSTONED", "The source cannot be recreated.");
 
 export function sourceDescriptor(input: SourceDocument): Descriptor {
   if (!input.about_entity_id) throw new ApiError(422, "SCHEMA_VALUE_INVALID", "This slice requires a confirmed subject.");
@@ -33,6 +36,9 @@ export function verifySourceGrant(grant: Grant, input: SourceDocument): Descript
     ? grant.caller_type === "trusted_adapter" && input.authority_kind === "user_reported"
     : grant.caller_type === "trusted_importer" && input.authority_kind === "external_committed";
   if (!allowed) throw new ApiError(403, "AUTHORITY_ESCALATION_DENIED", "The registered caller cannot assert this authority.");
+  if (input.origin_ref && input.domains.length === 1 && input.domains[0] === NATIVE_CHAT_DOMAIN && input.mode === "sync") {
+    return descriptor;
+  }
   if (input.domains.length !== 1 || !isRecordDomain(input.domains[0])
     || (input.domains[0] === "health.weight" && input.mode !== "ordered_import")) throw unsupported();
   return descriptor;
@@ -183,21 +189,76 @@ async function resolvePendingLinks(client: PoolClient, scope: Scope, input: Sour
   }
 }
 
+async function checkNativeChatRegistration(
+  client: PoolClient, grant: Grant, descriptor: Descriptor, origin: ChatOrigin, expectedScope: Scope | undefined,
+) {
+  if (!expectedScope || grant.tenant_id !== expectedScope.tenant_id || grant.owner_id !== expectedScope.owner_id
+    || grant.domains.length !== 1 || grant.domains[0] !== NATIVE_CHAT_DOMAIN) throw missing();
+  const registration = await client.query(`SELECT 1 FROM native_chat_registrations
+    WHERE tenant_id=$1 AND owner_id=$2 AND grant_id=$3 AND source_system_id=$4 AND entity_id=$5 FOR SHARE`,
+  [...scopeValues(grant), grant.grant_id, origin.source_system_id, descriptor.entity_id]);
+  if (!registration.rowCount) throw missing();
+}
+
+async function replayNativeChat(
+  client: PoolClient, grant: Grant, input: SourceDocument, origin: ChatOrigin, key: string, requestHash: string,
+): Promise<Receipt | undefined> {
+  const bound = (await client.query<Descriptor & {
+    source_id: string; group_id: string; operation_id: string; request_hash: string; erased: boolean;
+  }>(`SELECT b.source_id,s.group_id,s.entity_id,s.domains,r.operation_id,r.request_hash,d.source_id IS NOT NULL AS erased
+    FROM native_chat_origins b
+    JOIN sources s USING (tenant_id,owner_id,source_id)
+    JOIN source_revisions r USING (tenant_id,owner_id,source_id)
+    LEFT JOIN lifecycle_erased_sources d USING (tenant_id,owner_id,source_id)
+    WHERE (b.tenant_id,b.owner_id,b.source_system_id,b.conversation_id,b.item_id)=($1,$2,$3,$4,$5) AND r.version=1`,
+  [...scopeValues(grant), origin.source_system_id, origin.conversation_id, origin.item_id])).rows[0];
+  if (!bound) return undefined;
+  if (bound.entity_id !== input.about_entity_id) throw missing();
+  checkScope(grant, bound);
+  if (bound.erased) throw sourceTombstoned();
+  if (bound.source_id !== input.source_id || bound.group_id !== input.source_group_id) {
+    throw new ApiError(409, "ORIGIN_ALREADY_BOUND", "The chat item already has a source identity.", false, {
+      source_id: bound.source_id, source_group_id: bound.group_id, source_version: 1, binding_state: "materialized",
+    });
+  }
+  if (bound.request_hash !== requestHash) {
+    throw new ApiError(409, "SOURCE_MUTATION_UNSUPPORTED", "The original chat input cannot be replaced.");
+  }
+  const result = await operation(client, grant, bound.operation_id);
+  await bindRetry(client, grant, key, requestHash, bound.operation_id);
+  return visibleReceipt(result, grant);
+}
+
 export async function writeSync(
-  database: Pool, auth: Credential, key: string, input: SourceDocument, fault?: Fault,
+  database: Pool, auth: Credential, key: string, input: SourceDocument, fault?: Fault, expectedScope?: Scope,
 ): Promise<Receipt> {
   const requestHash = fingerprint(input);
   let committed = false;
   const receipt = await transaction(database, async (client) => {
     const grant = await authorize(client, auth, "source.write", true);
     const descriptor = verifySourceGrant(grant, input);
+    const origin = input.origin_ref;
+    if (origin) await checkNativeChatRegistration(client, grant, descriptor, origin, expectedScope);
     await lockOwner(client, grant);
+    if (origin) {
+      const tombstone = (await client.query<{ entity_id: string; native: boolean }>(
+        `SELECT d.entity_id,b.source_id IS NOT NULL AS native FROM lifecycle_erased_sources d
+         LEFT JOIN native_chat_origins b USING (tenant_id,owner_id,source_id)
+         WHERE (d.tenant_id,d.owner_id,d.source_id)=($1,$2,$3)`, [...scopeValues(grant), input.source_id],
+      )).rows[0];
+      if (tombstone) throw tombstone.native && tombstone.entity_id === descriptor.entity_id ? sourceTombstoned() : missing();
+    }
     const prior = await lookupRetry(client, grant, key, requestHash);
     if (prior) return prior;
+    if (origin) {
+      const replay = await replayNativeChat(client, grant, input, origin, key, requestHash);
+      if (replay) return replay;
+    }
     const current = await head(client, grant, input.source_id);
     if (current) {
       checkScope(grant, current);
-      if (current.group_id !== input.source_group_id || current.kind !== "user_input" || current.entity_id !== descriptor.entity_id) {
+      if (origin || current.domains.includes(NATIVE_CHAT_DOMAIN) || current.group_id !== input.source_group_id
+        || current.kind !== "user_input" || current.entity_id !== descriptor.entity_id) {
         throw new ApiError(409, "SOURCE_REVISION_CONFLICT", "The source identity is already bound.");
       }
       const old = (await client.query<Revision>(`SELECT operation_id, request_hash, document FROM source_revisions
@@ -221,6 +282,10 @@ export async function writeSync(
     const applied = await appliedReceipt(client, id, input.source_id, version, false);
     await insertOperation(client, grant, descriptor, applied);
     await writeRevision(client, grant, input, version, requestHash, id);
+    if (origin) {
+      await client.query(`INSERT INTO native_chat_origins (tenant_id,owner_id,source_system_id,conversation_id,item_id,source_id)
+        VALUES ($1,$2,$3,$4,$5,$6)`, [...scopeValues(grant), origin.source_system_id, origin.conversation_id, origin.item_id, input.source_id]);
+    }
     await bindRetry(client, grant, key, requestHash, id);
     await resolvePendingLinks(client, grant, input, version);
     fault?.("beforeSyncCommit");

@@ -35,6 +35,7 @@ export function fingerprint(value: unknown): string {
 }
 
 export const id = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+export const NATIVE_CHAT_DOMAIN = "conversation.input";
 const recordDomain = z.enum(["hydration", "health.weight"]);
 export type RecordDomain = z.infer<typeof recordDomain>;
 export const isRecordDomain = (value: unknown): value is RecordDomain => recordDomain.safeParse(value).success;
@@ -141,7 +142,7 @@ export function idempotencyKey(value: string | undefined): string {
   return decode(id, value);
 }
 
-export function parseSource(payload: unknown): SourceDocument {
+export function parseSource(payload: unknown, enableNativeChat = false): SourceDocument {
   const input: SourceDocument = decode(document, payload);
   unique(input.domains);
   validateTimezone(input.timezone);
@@ -167,13 +168,25 @@ export function parseSource(payload: unknown): SourceDocument {
     || input.expected_source_version !== undefined || input.caller_revision_key) {
     throw invalid("Ordered import requires an external record and registered event identity.");
   }
-  if (input.source_kind === "agent_note" || input.origin_ref || input.input_origin_binding
+  if (input.source_kind === "agent_note" || input.input_origin_binding
     || input.lifecycle !== "active" || input.revision_intent === "authoritative_reconcile") throw unsupported();
 
   const content = input.content;
   if (!content || (!content.text && !content.structured)) throw invalidValue();
   const size = Buffer.byteLength(content.text ?? "") + (content.structured ? Buffer.byteLength(JSON.stringify(content.structured)) : 0);
   if (size > 16_384) throw tooLarge();
+  if (input.origin_ref || input.domains.includes(NATIVE_CHAT_DOMAIN)) {
+    if (!enableNativeChat || !input.origin_ref || input.mode !== "sync" || input.source_kind !== "user_input"
+      || input.domains.length !== 1 || input.domains[0] !== NATIVE_CHAT_DOMAIN) throw unsupported();
+    if (input.origin_ref.origin_revision !== 1) {
+      throw new ApiError(409, "SOURCE_MUTATION_UNSUPPORTED", "The registered source supports its original message only.");
+    }
+    if (input.expected_source_version !== 0) {
+      throw new ApiError(403, "SOURCE_WRITE_POLICY_DENIED", "The registered source only permits creation.");
+    }
+    if (!input.recorded_at || !content.text?.trim() || content.text.includes("\0") || !content.text.isWellFormed()
+      || content.structured || input.occurred || input.revision_intent || input.source_attestation) throw invalidValue();
+  }
   if (input.domains.includes("health.weight") && (input.mode !== "ordered_import"
     || input.domains.length !== 1 || content.structured?.schema_id !== "health.weight")) throw unsupported();
   if (content.structured) {

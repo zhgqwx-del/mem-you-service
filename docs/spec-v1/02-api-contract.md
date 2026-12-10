@@ -217,6 +217,8 @@ policy_suppressed仍核最小外部版本/hash与受信关联，执行下段及0
 
 聊天origin唯一键不含run/pipeline/revision。相同origin已绑定其他source/group时409 ORIGIN_ALREADY_BOUND；details只在当前权限允许时给canonical source_id/source_group_id/source_version/binding_state，预约未落源时source_version=null且binding_state=reserved。客户端复用该计划，不新建另一组。旧origin_revision返回409 STALE_ORIGIN_REVISION，同原修订异指纹409 ORIGIN_REVISION_CONFLICT；不可变适配器检测同ID原文改变409 SOURCE_MUTATION_UNSUPPORTED并阻断当前使用。服务核会话级origin_scope_gate，已删除会话的未知迟到item也拒收；ordinary sync不得解除此门禁。
 
+本机原生来源实验使用单独的 `conversation.input` 域，在显式启用并完成来源注册后接受不可变聊天项。请求必须带 `X-Diandi-Expected-Tenant` 和 `X-Diandi-Expected-Owner`。默认关闭，原文只供隔离测试库的运维夹具核对。完整的原生会话生命周期验收仍按 04 执行。 [实验接入与验证范围](../../changes/012-native-chat-source-binding/design.md)
+
 补采连接的注册写入策略固定为`create_only_chat_ingest`，这是服务端连接权限，不是请求可写字段：只允许user_input＋sync、expected_source_version=0及已核对的接入后source plan。登记此策略的调用者请求替换现有source时返回403 SOURCE_WRITE_POLICY_DENIED。未绑定origin的首次创建、或reserved计划的首次物化，与来源首revision同事务完成；已有materialized来源只读核对原修订/指纹和当前门禁后复用，不更改正文、主体、确认状态或其他输入metadata。VERSION_CONFLICT/ORIGIN_ALREADY_BOUND后仅解析canonical身份并复用有权回执，不把latest source_version填入旧payload重试；已撤回/擦除/隔离不算可用already_present。普通用户更正与可信metadata修订使用独立授权及CAS。history worker的already_present是任务逐项结果，不新增一个绕过sources合同的公开upsert模式，详见06§3.1.1。
 
 conversation门禁只约束原聊天user_input lineage及依赖。独立有效external_record晚到时仍正常应用其有序事件；若附带input_origin_binding已被聊天删除阻断，仅保存blocked关联及原断言门禁，不物化原话、不整组erase业务证据，也不因这一阻断毒化业务流。真正的身份计划冲突仍隔离对账，不借此静默改绑。

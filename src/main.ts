@@ -10,12 +10,16 @@ import type { Fault } from "./sources.ts";
 
 export async function startMemoryServer(options: {
   database: Pool; port: number; workerIntervalMs?: number; fault?: Fault; controlLedgerDirectory?: string;
-  recovery?: RecoveryAdmission;
+  recovery?: RecoveryAdmission; enableNativeChat?: boolean;
 }) {
+  if (options.enableNativeChat && process.env.NODE_ENV === "production") {
+    throw new Error("The native chat source experiment is only available in local development.");
+  }
   await verifySchema(options.database);
   const lifecycle = await openLifecycle(options.database, options.controlLedgerDirectory, options.recovery);
   const server = createServer((request, response) => {
-    void handleMemoryRequest(options.database, request, response, options.fault, lifecycle).catch(() => response.destroy());
+    void handleMemoryRequest(options.database, request, response, options.fault, lifecycle, options.enableNativeChat)
+      .catch(() => response.destroy());
   });
   const listening = once(server, "listening");
   server.listen(options.port, "127.0.0.1");
@@ -52,11 +56,13 @@ if (import.meta.main) {
     if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("Invalid Memory listen port");
     const recoveryMode = process.env.MEMORY_RECOVERY_MODE;
     const journalCheckpointSha256 = process.env.MEMORY_RECOVERY_JOURNAL_CHECKPOINT_SHA256;
+    const nativeChat = process.env.MEMORY_ENABLE_NATIVE_CHAT;
+    if (nativeChat !== undefined && nativeChat !== "1") throw new Error("Enable native chat explicitly with MEMORY_ENABLE_NATIVE_CHAT=1");
     if ((recoveryMode !== undefined && recoveryMode !== "1") || (journalCheckpointSha256 !== undefined && recoveryMode !== "1")) {
       throw new Error("Set both the explicit recovery mode and its independent journal checkpoint");
     }
     const memory = await startMemoryServer({ database, port, controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR,
-      recovery: recoveryMode === "1" ? { journalCheckpointSha256 } : undefined });
+      recovery: recoveryMode === "1" ? { journalCheckpointSha256 } : undefined, enableNativeChat: nativeChat === "1" });
     process.stdout.write(`Memory D1 listening at ${memory.url}\n`);
     let stopped = false;
     function close() {

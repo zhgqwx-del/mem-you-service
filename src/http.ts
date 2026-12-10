@@ -90,7 +90,7 @@ function json(response: ServerResponse, status: number, requestId: string, body:
 }
 
 export async function handleMemoryRequest(database: Pool, request: IncomingMessage, response: ServerResponse, fault?: Fault,
-  lifecycle?: LifecycleAdmission) {
+  lifecycle?: LifecycleAdmission, enableNativeChat = false) {
   const requestId = randomUUID();
   const dispatch = async () => {
     const url = new URL(request.url ?? "/", "http://localhost");
@@ -101,8 +101,10 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     if (request.method === "POST" && path === "/v1/sources:upsert") {
       emptyQuery(url);
       const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
-      const input = parseSource(await jsonBody(request, 65_536));
-      const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault)
+      const input = parseSource(await jsonBody(request, 65_536), enableNativeChat);
+      const scope = input.origin_ref ? contextScope(request) : undefined;
+      if (input.origin_ref && !scope) throw invalid("Provide the configured native chat tenant and owner identifiers.");
+      const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope)
         : await receiveExternal(database, auth, key, input, fault);
       json(response, result.status === "accepted" ? 202 : 200, requestId, result);
       return;
