@@ -282,7 +282,9 @@ conversation门禁只约束原聊天user_input lineage及依赖。独立有效ex
 
 #### DIANDI-013 本机显式声明派生
 
-派生默认关闭。本机同时启用 `MEMORY_ENABLE_NATIVE_CHAT=1`、`MEMORY_ENABLE_NATIVE_CHAT_DERIVATION=1` 和独立生命周期日志时，才对新写入的显式声明排队。示例如 `记住 偏好 reply-style：简洁`、`更正 偏好 reply-style v1：详细`。识别陈述、偏好、约束和待办，值限单行及 160 UTF-8 字节。只读取已经持久化的本人原生用户消息。队列随原来源事务提交，后台在本人范围内检查当前写入授权、策略代次和源现行性，再以槽位及预期版本应用。旧版本的投影正文清空，原新来源引用仍分别对应各自版本。旧来源重投不会再排队。
+派生默认关闭。本机命令行同时启用 `MEMORY_ENABLE_NATIVE_CHAT=1`、`MEMORY_ENABLE_NATIVE_CHAT_DERIVATION=1`，并配置独立生命周期和原生恢复日志时，才对新写入的显式声明排队。示例如 `记住 偏好 reply-style：简洁`、`更正 偏好 reply-style v1：详细`。识别陈述、偏好、约束和待办，值限单行及 160 UTF-8 字节。只读取已经持久化的本人原生用户消息。队列随原来源事务提交，后台在本人范围内检查当前写入授权、策略代次和源现行性，再以槽位及预期版本应用。旧版本的投影正文清空，原新来源引用仍分别对应各自版本。旧来源重投不会再排队。
+
+本机单库恢复通过独立控制与原生恢复 checkpoint 固定要核对的记录。恢复中普通读写返回 503。持有原注册 source writer、显式主体头和 `X-Diandi-Recovery-Checkpoint` 的环回适配器调用 `POST /v1/native-chat:recovery-next`，传入 `source_system_id`，获取本人原下一笔 `source_id`、`conversation_id`、`item_id` 或无内容状态 `waiting`、`done`。随后带相同证明在 `/v1/sources:upsert` 重投原请求及幂等键。Memory 校验授权、原有顺序和派生，删除或撤权优先抑制输入。 [本机操作](../../changes/015-native-chat-recovery/recovery.md)
 
 `POST /v1/native-chat:evidence` 需要独立注册的 `evidence.read` 凭据和显式租户、本人请求头。请求字段为 `source_system_id`、`conversation_id`、`slot` 和 `version`。成功只返回精确 memory 引用、声明种类、`conversation.native-declaration` 结构化投影和来源 ID/版本引用。授权范围内的旧版返回 `409 STALE_REFERENCE`，删除、撤权和不可见返回 `404 NOT_FOUND_OR_NOT_VISIBLE`。本机原聊天正文的普通证据批查和上下文仍保持隔离。
 

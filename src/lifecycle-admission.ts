@@ -10,7 +10,7 @@ export type LifecycleAdmission = {
   close(): Promise<void>;
 };
 
-export type RecoveryAdmission = { journalCheckpointSha256?: string };
+export type RecoveryAdmission = { journalCheckpointSha256?: string; nativeCheckpointSha256?: string };
 
 const unavailable = () => new ApiError(503, "LIFECYCLE_RECOVERY_UNAVAILABLE", "Memory lifecycle recovery could not be verified.", true);
 

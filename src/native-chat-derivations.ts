@@ -57,12 +57,18 @@ export async function queueNativeChatDerivation(client: PoolClient, grant: Grant
   [...scopeValues(grant), source.source_id, version, grant.grant_id, grant.policy_epoch]);
 }
 
-type Job = Scope & { source_id: string; source_version: string; grant_id: string; policy_epoch: string };
+export function isNativeDeclaration(source: StoredSource): boolean {
+  return !!parseDeclaration(source.content?.text);
+}
+
+export type NativeJob = Scope & { source_id: string; source_version: string; grant_id: string; policy_epoch: string };
+type Job = NativeJob;
 type Source = Descriptor & { source_system_id: string; conversation_id: string; group_id: string;
   head_version: string; document: StoredSource };
 type Slot = { memory_id: string; memory_kind: MemoryKind; entity_id: string; head_version: string; erased: boolean };
 type Coordinates = Pick<Source, "source_system_id" | "conversation_id">;
-type JobOutcome = "applied" | "conflict" | "suppressed";
+export type JobOutcome = "applied" | "conflict" | "suppressed";
+export type OutcomeObserver = (client: PoolClient, job: NativeJob, outcome: JobOutcome) => Promise<void>;
 
 async function finish(client: PoolClient, job: Job, status: JobOutcome) {
   await client.query(`UPDATE native_chat_derivation_jobs SET status=$5
@@ -128,10 +134,13 @@ async function writeProjection(client: PoolClient, job: Job, grant: Grant, sourc
   return "applied";
 }
 
-export async function applyNextNativeChatDerivation(database: Pool, fault?: Fault) {
+export async function applyNextNativeChatDerivation(database: Pool, fault?: Fault, observe?: OutcomeObserver,
+  target?: Scope & { source_id: string }) {
   const worked = await transaction(database, async client => {
     const job = (await client.query<Job>(`SELECT tenant_id,owner_id,source_id,source_version,grant_id,policy_epoch
-      FROM native_chat_derivation_jobs WHERE status='pending' ORDER BY job_sequence LIMIT 1`)).rows[0];
+      FROM native_chat_derivation_jobs WHERE status='pending'
+        AND ($1::text IS NULL OR (tenant_id,owner_id,source_id)=($1,$2,$3)) ORDER BY job_sequence LIMIT 1`,
+    target ? [...scopeValues(target), target.source_id] : [null, null, null])).rows[0];
     if (!job) return false;
 
     // Follow the same owner-before-job lock order as native lifecycle control.
@@ -160,6 +169,7 @@ export async function applyNextNativeChatDerivation(database: Pool, fault?: Faul
     }
     await finish(client, job, outcome);
     fault?.("beforeNativeDerivationCommit");
+    await observe?.(client, job, outcome);
     return true;
   });
   if (worked) fault?.("afterNativeDerivationCommit");

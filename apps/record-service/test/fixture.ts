@@ -86,6 +86,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   const pools: Pool[] = [];
   const servers: ReturnType<typeof start>[] = [];
   const ledgerDir = lifecycle || nativeChat ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
+  const nativeLedgerDir = nativeChat?.evidenceToken ? await realpath(await mkdtemp(join(tmpdir(), "diandi-native-recovery-"))) : undefined;
   t.after(async () => {
     try {
       for (const server of servers.reverse()) await server.stop();
@@ -95,6 +96,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     } finally {
       await admin.end();
       if (ledgerDir) await rm(ledgerDir, { recursive: true, force: true });
+      if (nativeLedgerDir) await rm(nativeLedgerDir, { recursive: true, force: true });
     }
   });
   const version = (await admin.query("SHOW server_version_num")).rows[0].server_version_num;
@@ -233,6 +235,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     const server = start(new URL(entry, import.meta.url), {
       MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
       ...(ledgerDir ? { MEMORY_CONTROL_LEDGER_DIR: ledgerDir } : {}),
+      ...(nativeLedgerDir ? { MEMORY_NATIVE_RECOVERY_LEDGER_DIR: nativeLedgerDir } : {}),
       ...(nativeChat ? { MEMORY_ENABLE_NATIVE_CHAT: "1" } : {}),
       ...(nativeChat?.evidenceToken ? { MEMORY_ENABLE_NATIVE_CHAT_DERIVATION: "1" } : {}),
     }, /Memory D1 listening at (http:\/\/127\.0\.0\.1:\d+)/);

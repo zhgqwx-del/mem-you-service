@@ -13,6 +13,7 @@ import { eraseSource, observeLifecycleOperation, revokeGrant } from "./lifecycle
 import { rememberHydration, reviseHydration } from "./memories.ts";
 import { readNativeChatEvidence } from "./native-chat-derivations.ts";
 import { checkNativeChat, controlNativeChat, listDeletedNativeChats } from "./native-chat-lifecycle.ts";
+import { nativeRecoveryUnavailable, type NativeChatRecovery } from "./native-chat-recovery.ts";
 import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parsePrepare, parseSource, parseValidate, tooLarge, unsupported } from "./protocol.ts";
 import { observeOperation, writeSync, type Fault } from "./sources.ts";
 
@@ -98,24 +99,42 @@ function json(response: ServerResponse, status: number, requestId: string, body:
 }
 
 export async function handleMemoryRequest(database: Pool, request: IncomingMessage, response: ServerResponse, fault?: Fault,
-  lifecycle?: LifecycleAdmission, enableNativeChat = false, enableNativeChatDerivation = false) {
+  lifecycle?: LifecycleAdmission, enableNativeChat = false, enableNativeChatDerivation = false, nativeRecovery?: NativeChatRecovery) {
   const requestId = randomUUID();
   // Read bounded bodies before admission and hold admission only while handling an observation or mutation.
   const admit = <T>(handler: () => Promise<T>) => lifecycle ? lifecycle.run(handler) : handler();
   const ok = (handler: () => Promise<object>) => admit(async () => json(response, 200, requestId, await handler()));
   const dispatch = async () => {
     const url = new URL(request.url ?? "/", "http://localhost");
-    const auth = credential(request.headers);
     const path = url.pathname;
+    const checkpoint = request.headers["x-diandi-recovery-checkpoint"];
+    const recoveryNext = request.method === "POST" && path === "/v1/native-chat:recovery-next";
+    const sourceWrite = request.method === "POST" && path === "/v1/sources:upsert";
+    const recoveryReplay = sourceWrite && checkpoint !== undefined;
+    if (nativeRecovery?.catchingUp && !recoveryNext && !recoveryReplay) throw nativeRecoveryUnavailable();
+    if (recoveryNext || recoveryReplay) {
+      if (!nativeRecovery) throw unsupported();
+      nativeRecovery.checkCheckpoint(checkpoint);
+    }
+    const auth = credential(request.headers);
     const journal = lifecycle?.journal;
     const requestKey = () => idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
-    if (request.method === "POST" && path === "/v1/sources:upsert") {
+    if (recoveryNext && nativeRecovery) {
+      emptyQuery(url);
+      const payload = await jsonBody(request, 4_096);
+      return ok(() => nativeRecovery.nextFor(auth, nativeScope(request), payload));
+    }
+    if (sourceWrite) {
       emptyQuery(url);
       const key = requestKey();
       const input = parseSource(await jsonBody(request, 65_536), enableNativeChat);
       const scope = input.origin_ref ? nativeScope(request) : undefined;
       return admit(async () => {
-        const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope, enableNativeChatDerivation)
+        if (recoveryReplay && nativeRecovery) {
+          json(response, 200, requestId, await nativeRecovery.replay(auth, nativeScope(request), input, key, fault));
+          return;
+        }
+        const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope, enableNativeChatDerivation, nativeRecovery)
           : await receiveExternal(database, auth, key, input, fault);
         json(response, result.status === "accepted" ? 202 : 200, requestId, result);
       });

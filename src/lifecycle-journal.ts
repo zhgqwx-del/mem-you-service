@@ -39,16 +39,19 @@ const identityName = "identity.json";
 const orphanName = /^\.new-[0-9a-f-]{36}$/;
 const maxEntryBytes = 8192;
 
-export class ControlJournal {
+export class DurableJournal<Entry extends object> {
   private readonly directory: string;
+  private readonly decodeEntry: (value: unknown) => Entry;
   readonly identity: string;
 
-  private constructor(directory: string, identity: string) {
+  private constructor(directory: string, identity: string, decodeEntry: (value: unknown) => Entry) {
     this.directory = directory;
     this.identity = identity;
+    this.decodeEntry = decodeEntry;
   }
 
-  static async load(directory: string, expectedIdentity: string | undefined): Promise<ControlJournal> {
+  static async load<Entry extends object>(directory: string, expectedIdentity: string | undefined,
+    decodeEntry: (value: unknown) => Entry, allowCreate = true): Promise<DurableJournal<Entry>> {
     if (!isAbsolute(directory) || (await lstat(directory)).isSymbolicLink()) throw new Error("Expected a private control journal directory");
     const resolved = await realpath(directory);
     const stats = await lstat(resolved);
@@ -58,14 +61,14 @@ export class ControlJournal {
     const names = await readdir(resolved);
     let identity: string;
     if (names.includes(identityName)) {
-      identity = id.parse((await ControlJournal.read(resolved, identityName)).identity);
+      identity = id.parse((await DurableJournal.read(resolved, identityName)).identity);
     } else {
-      if (expectedIdentity || names.some(name => !orphanName.test(name))) throw new Error("Control journal identity is unavailable");
+      if (!allowCreate || expectedIdentity || names.some(name => !orphanName.test(name))) throw new Error("Control journal identity is unavailable");
       identity = randomUUID();
-      await ControlJournal.persist(resolved, identityName, { identity });
+      await DurableJournal.persist(resolved, identityName, { identity });
     }
     if (expectedIdentity && identity !== expectedIdentity) throw new Error("Control journal identity changed");
-    return new ControlJournal(resolved, identity);
+    return new DurableJournal(resolved, identity, decodeEntry);
   }
 
   private static async read(directory: string, name: string): Promise<{ identity?: unknown } & object> {
@@ -94,16 +97,16 @@ export class ControlJournal {
     await unlink(partial);
   }
 
-  async intents(): Promise<ControlIntent[]> {
+  async entries(): Promise<Entry[]> {
     const names = await readdir(this.directory);
-    if (id.parse((await ControlJournal.read(this.directory, identityName)).identity) !== this.identity
+    if (id.parse((await DurableJournal.read(this.directory, identityName)).identity) !== this.identity
       || names.some(name => name !== identityName && !entryName.test(name) && !orphanName.test(name))) {
       throw new Error("Control journal changed unexpectedly");
     }
     const entries = names.filter(name => entryName.test(name)).sort();
     return Promise.all(entries.map(async (name, i) => {
       if (this.entry(i + 1) !== name) throw new Error("Control journal sequence is incomplete");
-      return schema.parse(await ControlJournal.read(this.directory, name));
+      return this.decodeEntry(await DurableJournal.read(this.directory, name));
     }));
   }
 
@@ -111,8 +114,21 @@ export class ControlJournal {
     return String(sequence).padStart(15, "0") + ".json";
   }
 
-  async append(intent: ControlIntent): Promise<void> {
-    const entries = await this.intents();
-    await ControlJournal.persist(this.directory, this.entry(entries.length + 1), schema.parse(intent));
+  async append(entry: Entry): Promise<void> {
+    const entries = await this.entries();
+    await DurableJournal.persist(this.directory, this.entry(entries.length + 1), this.decodeEntry(entry));
   }
+}
+
+export class ControlJournal {
+  private readonly journal: DurableJournal<ControlIntent>;
+  private constructor(journal: DurableJournal<ControlIntent>) { this.journal = journal; }
+
+  static async load(directory: string, expectedIdentity: string | undefined, allowCreate = true): Promise<ControlJournal> {
+    return new ControlJournal(await DurableJournal.load(directory, expectedIdentity, value => schema.parse(value), allowCreate));
+  }
+
+  get identity() { return this.journal.identity; }
+  intents() { return this.journal.entries(); }
+  append(intent: ControlIntent) { return this.journal.append(intent); }
 }

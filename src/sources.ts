@@ -5,14 +5,19 @@ import {
   type Credential, type Descriptor, type Grant, type Scope,
 } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { queueNativeChatDerivation } from "./native-chat-derivations.ts";
+import { isNativeDeclaration, queueNativeChatDerivation } from "./native-chat-derivations.ts";
 import { assertNativeChatOpen, requireNativeChatRegistration } from "./native-chat-lifecycle.ts";
+import type { NativeSourceEntry } from "./native-chat-recovery.ts";
 import { ApiError, fingerprint, isRecordDomain, missing, NATIVE_CHAT_DOMAIN, unsupported,
   type InputSelector, type SourceDocument } from "./protocol.ts";
 
 export type FaultPoint = "beforeSyncCommit" | "afterSyncCommit" | "afterReceiveCommit" | "beforeApplyCommit" | "afterApplyCommit"
   | "afterLifecycleIntent" | "beforeNativeDerivationCommit" | "afterNativeDerivationCommit";
 export type Fault = (point: FaultPoint) => void;
+export type NativeSourceRecorder = {
+  operationId(client: PoolClient, source: Omit<NativeSourceEntry, "operation_id">): Promise<string | undefined>;
+  record(entry: NativeSourceEntry): Promise<void>;
+};
 export type Receipt = Record<string, unknown> & {
   operation_id: string;
   status: "accepted" | "applied" | "failed";
@@ -222,7 +227,7 @@ async function replayNativeChat(
 
 export async function writeSync(
   database: Pool, auth: Credential, key: string, input: SourceDocument, fault?: Fault, expectedScope?: Scope,
-  enableNativeChatDerivation = false,
+  enableNativeChatDerivation = false, recorder?: NativeSourceRecorder,
 ): Promise<Receipt> {
   const requestHash = fingerprint(input);
   let committed = false;
@@ -274,7 +279,13 @@ export async function writeSync(
         current ? { current_version: previous } : undefined);
     }
     const version = previous + 1;
-    const id = randomUUID();
+    const native = recorder && origin && enableNativeChatDerivation && isNativeDeclaration(input) ? {
+      kind: "source" as const, tenant_id: grant.tenant_id, owner_id: grant.owner_id,
+      source_system_id: origin.source_system_id, conversation_id: origin.conversation_id, item_id: origin.item_id,
+      source_id: input.source_id, request_hash: requestHash, request_key: key, grant_id: grant.grant_id,
+      policy_epoch: Number(grant.policy_epoch),
+    } : undefined;
+    const id = (native ? await recorder!.operationId(client, native) : undefined) ?? randomUUID();
     const applied = await appliedReceipt(client, id, input.source_id, version, false);
     await insertOperation(client, grant, descriptor, applied);
     await writeRevision(client, grant, input, version, requestHash, id);
@@ -286,6 +297,7 @@ export async function writeSync(
     await bindRetry(client, grant, key, requestHash, id);
     await resolvePendingLinks(client, grant, input, version);
     fault?.("beforeSyncCommit");
+    if (native) await recorder!.record({ ...native, operation_id: id });
     committed = true;
     return applied;
   });
