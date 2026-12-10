@@ -29,7 +29,7 @@ export async function transaction<T>(database: Pool, use: (client: PoolClient) =
 
 const migrations = ["001_sources.sql", "002_hydration_context.sql", "003_hydration_memory_cas.sql", "004_hydration_lifecycle.sql",
   "005_consumer_record_domain.sql", "006_native_chat_sources.sql", "007_native_chat_lifecycle.sql", "008_native_chat_derivations.sql",
-  "009_native_chat_recovery.sql"];
+  "009_native_chat_recovery.sql", "010_retrieval_index.sql"];
 type Migration = { version: number; checksum: string; sql: string };
 
 async function migrationFiles(): Promise<Migration[]> {
@@ -89,7 +89,7 @@ if (import.meta.main) {
   const database = connectDatabase(process.env.MEMORY_DATABASE_URL ?? "", schema);
   try {
     await migrateDatabase(database, schema);
-    process.stdout.write("Memory migrations 001-009 verified\n");
+    process.stdout.write("Memory migrations 001-010 verified\n");
   } finally {
     await database.end();
   }

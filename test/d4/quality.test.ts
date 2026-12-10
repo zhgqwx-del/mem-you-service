@@ -70,6 +70,7 @@ test(`${development ? "DIANDI-006 development" : "DIANDI-005 held-out"} Chinese 
       assert.equal(bundleHash, `sha256:${hash(canonical)}`);
       assert.deepEqual(JSON.parse(canonical), { purpose, items, gaps });
       assert.equal(response.body.budget.requested_tokens, budget);
+      if (process.env.D4_QUALITY_MANAGED_INDEX === "1") assert.match(response.body.coverage.index_generation, /^[0-9a-f-]{36}$/);
       assert.ok(Array.isArray(items));
       if (development) {
         assert.equal(response.body.budget.used_tokens, Buffer.byteLength(canonical));

@@ -14,6 +14,7 @@ import { rememberHydration, reviseHydration } from "./memories.ts";
 import { readNativeChatEvidence } from "./native-chat-derivations.ts";
 import { checkNativeChat, controlNativeChat, listDeletedNativeChats } from "./native-chat-lifecycle.ts";
 import { nativeRecoveryUnavailable, type NativeChatRecovery } from "./native-chat-recovery.ts";
+import type { RetrievalIndexGate } from "./retrieval-index.ts";
 import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parsePrepare, parseSource, parseValidate, tooLarge, unsupported } from "./protocol.ts";
 import { observeOperation, writeSync, type Fault } from "./sources.ts";
 
@@ -99,7 +100,8 @@ function json(response: ServerResponse, status: number, requestId: string, body:
 }
 
 export async function handleMemoryRequest(database: Pool, request: IncomingMessage, response: ServerResponse, fault?: Fault,
-  lifecycle?: LifecycleAdmission, enableNativeChat = false, enableNativeChatDerivation = false, nativeRecovery?: NativeChatRecovery) {
+  lifecycle?: LifecycleAdmission, enableNativeChat = false, enableNativeChatDerivation = false, nativeRecovery?: NativeChatRecovery,
+  retrievalIndex?: RetrievalIndexGate) {
   const requestId = randomUUID();
   // Read bounded bodies before admission and hold admission only while handling an observation or mutation.
   const admit = <T>(handler: () => Promise<T>) => lifecycle ? lifecycle.run(handler) : handler();
@@ -173,13 +175,13 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       emptyQuery(url);
       const key = requestKey();
       const input = parsePrepare(await jsonBody(request, 16_384));
-      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request), lifecycle));
+      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request), lifecycle, retrievalIndex));
       return;
     }
     if (request.method === "POST" && path === "/v1/bundles:validate") {
       emptyQuery(url);
       const input = parseValidate(await jsonBody(request, 16_384));
-      json(response, 200, requestId, await validateContext(database, auth, input, contextScope(request), lifecycle));
+      json(response, 200, requestId, await validateContext(database, auth, input, contextScope(request), lifecycle, retrievalIndex));
       return;
     }
     if (journal) {

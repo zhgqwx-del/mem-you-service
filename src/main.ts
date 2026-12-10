@@ -8,11 +8,13 @@ import { applyNext } from "./import.ts";
 import { openLifecycle, type RecoveryAdmission } from "./lifecycle-admission.ts";
 import { applyNextNativeChatDerivation } from "./native-chat-derivations.ts";
 import { NativeChatRecovery } from "./native-chat-recovery.ts";
+import { retrievalGenerationPattern, type RetrievalIndexGate } from "./retrieval-index.ts";
 import type { Fault } from "./sources.ts";
 
 export async function startMemoryServer(options: {
   database: Pool; port: number; workerIntervalMs?: number; fault?: Fault; controlLedgerDirectory?: string;
   recovery?: RecoveryAdmission; enableNativeChat?: boolean; enableNativeChatDerivation?: boolean; nativeRecoveryDirectory?: string;
+  retrievalIndex?: Omit<RetrievalIndexGate, "recoveryCheckpoint">;
 }) {
   if (options.enableNativeChatDerivation && !options.enableNativeChat) {
     throw new Error("Native chat derivation requires native chat and an independent lifecycle control journal.");
@@ -31,9 +33,11 @@ export async function startMemoryServer(options: {
     await lifecycle.close();
     throw error;
   });
+  const retrievalIndex = options.recovery ? { ...options.retrievalIndex,
+    recoveryCheckpoint: options.recovery.journalCheckpointSha256 } : options.retrievalIndex;
   const server = createServer((request, response) => {
     void handleMemoryRequest(options.database, request, response, options.fault, lifecycle, options.enableNativeChat,
-      options.enableNativeChatDerivation, nativeRecovery)
+      options.enableNativeChatDerivation, nativeRecovery, retrievalIndex)
       .catch(() => response.destroy());
   });
   const listening = once(server, "listening");
@@ -79,6 +83,14 @@ if (import.meta.main) {
     const nativeChat = process.env.MEMORY_ENABLE_NATIVE_CHAT;
     const nativeChatDerivation = process.env.MEMORY_ENABLE_NATIVE_CHAT_DERIVATION;
     const nativeRecoveryDirectory = process.env.MEMORY_NATIVE_RECOVERY_LEDGER_DIR;
+    const enableRetrievalIndex = process.env.MEMORY_ENABLE_RETRIEVAL_INDEX;
+    const expectedGeneration = process.env.MEMORY_RECOVERY_RETRIEVAL_GENERATION;
+    if (enableRetrievalIndex !== undefined && enableRetrievalIndex !== "1") {
+      throw new Error("Enable the managed retrieval index explicitly with MEMORY_ENABLE_RETRIEVAL_INDEX=1");
+    }
+    if (expectedGeneration !== undefined && (recoveryMode !== "1" || !retrievalGenerationPattern.test(expectedGeneration))) {
+      throw new Error("Set a verified retrieval generation only in explicit recovery mode");
+    }
     if (nativeChat !== undefined && nativeChat !== "1") throw new Error("Enable native chat explicitly with MEMORY_ENABLE_NATIVE_CHAT=1");
     if (nativeChatDerivation !== undefined && nativeChatDerivation !== "1") {
       throw new Error("Enable native chat derivation explicitly with MEMORY_ENABLE_NATIVE_CHAT_DERIVATION=1");
@@ -89,7 +101,7 @@ if (import.meta.main) {
       throw new Error("Set both the explicit recovery mode and its independent journal checkpoint");
     }
     const memory = await startMemoryServer({ database, port, controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR,
-      nativeRecoveryDirectory,
+      nativeRecoveryDirectory, retrievalIndex: { required: enableRetrievalIndex === "1", expectedGeneration },
       recovery: recoveryMode === "1" ? { journalCheckpointSha256, nativeCheckpointSha256 } : undefined, enableNativeChat: nativeChat === "1",
       enableNativeChatDerivation: nativeChatDerivation === "1" });
     process.stdout.write(`Memory D1 listening at ${memory.url}\n`);

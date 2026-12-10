@@ -401,6 +401,8 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 
 ## 6 上下文准备：`POST /v1/context:prepare`
 
+本机受管检索模式在 `coverage.index_generation` 回传当前代。饮水词法与向量读取使用同一份投影，向量只处理相同词法分数的已入选来源。重建未发布、代证明不匹配或当前授权范围内的词法投影缺失时，返回 `503 PLANNED_CHANNEL_UNAVAILABLE`，不交付上下文正文。旧代 bundle 进入失效流程。精确来源取证继续按权威版本和授权判定。 [本机重建](../../changes/016-retrieval-index-rebuild/rebuild.md)
+
 权限：`context.read`。full adapter在需要模型理解或历史的首个模型请求前确定性调用；已确认且不依赖历史的picker/纯产品指标路径可持久记录deterministic_no_history跳过检索（见03）。模型补查可以调用，但不因提供工具而保证首轮预取。此端点要求 `Idempotency-Key`。`current_input` 是线索，不自动成为存储来源，也不能作为证明自身的历史证据。prepare时登记consumer与bundle依赖；full宿主首次注入前还必须validate并原子确认绑定，防准备和注入之间已撤权。
 
 | 字段 | 类型 | 必填/默认/上限 |

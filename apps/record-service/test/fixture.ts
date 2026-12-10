@@ -11,6 +11,7 @@ import type { TestContext } from "node:test";
 import pg from "pg";
 import type { Pool } from "pg";
 import { connectDatabase, migrateDatabase } from "../../../src/db.ts";
+import { rebuildRetrievalIndex } from "../../../src/retrieval-index.ts";
 import type { AgentConfig } from "../src/feedback-agent.ts";
 import { migrateRecordDatabase } from "../src/db.ts";
 import { alice, bob, issuer } from "./issuer.ts";
@@ -85,7 +86,9 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   const createdRoles: string[] = [];
   const pools: Pool[] = [];
   const servers: ReturnType<typeof start>[] = [];
-  const ledgerDir = lifecycle || nativeChat ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
+  const managedRetrieval = process.env.DIANDI_FIXTURE_RETRIEVAL_INDEX === "1";
+  const ledgerDir = lifecycle || nativeChat || managedRetrieval
+    ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
   const nativeLedgerDir = nativeChat?.evidenceToken ? await realpath(await mkdtemp(join(tmpdir(), "diandi-native-recovery-"))) : undefined;
   t.after(async () => {
     try {
@@ -155,6 +158,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   await memoryOwner.query(`GRANT USAGE ON SCHEMA memory_data TO ${mem.name}, ${ma.name};
     GRANT SELECT ON ALL TABLES IN SCHEMA memory_data TO ${mem.name}, ${ma.name};
     GRANT INSERT, UPDATE ON ALL TABLES IN SCHEMA memory_data TO ${mem.name};
+    REVOKE INSERT, UPDATE ON index_generation, retrieval_projection, retrieval_canonical_input FROM ${mem.name};
     GRANT USAGE ON ALL SEQUENCES IN SCHEMA memory_data TO ${mem.name}`);
 
   const local = issuer();
@@ -228,6 +232,10 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   await assert.rejects(database(misplacedRole.toString(), "memory_data").query("SELECT 1"), { code: "42501" });
   await assert.rejects(productAudit.query("SELECT * FROM pg_catalog.pg_authid"), { code: "42501" });
   await assert.rejects(productAudit.query("UPDATE accounts SET active=false"), { code: "42501" });
+  if (managedRetrieval) {
+    assert.ok(ledgerDir);
+    await rebuildRetrievalIndex(memoryOwner, ledgerDir);
+  }
   function startMemory(port: string, workerIntervalMs?: number) {
     const entry = workerIntervalMs === undefined ? "../../../src/main.ts" : "../../../test/contract/server-child.ts";
     const portSettings = workerIntervalMs === undefined ? { MEMORY_PORT: port }
@@ -235,6 +243,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     const server = start(new URL(entry, import.meta.url), {
       MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
       ...(ledgerDir ? { MEMORY_CONTROL_LEDGER_DIR: ledgerDir } : {}),
+      ...(managedRetrieval ? { MEMORY_ENABLE_RETRIEVAL_INDEX: "1" } : {}),
       ...(nativeLedgerDir ? { MEMORY_NATIVE_RECOVERY_LEDGER_DIR: nativeLedgerDir } : {}),
       ...(nativeChat ? { MEMORY_ENABLE_NATIVE_CHAT: "1" } : {}),
       ...(nativeChat?.evidenceToken ? { MEMORY_ENABLE_NATIVE_CHAT_DERIVATION: "1" } : {}),

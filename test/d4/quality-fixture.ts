@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import type { TestContext } from "node:test";
+import { rebuildRetrievalIndex } from "../../src/retrieval-index.ts";
 import { digest, environment } from "../contract/fixture.ts";
 import {
   emptySubject, eraser, issuer, owners, qualityStream, qualitySystem, qualityTenant, reader, sourcesPerOwner, sourceVersions, subject,
@@ -85,5 +86,12 @@ export async function qualityFixture(t: TestContext, documents: ReturnType<typeo
     (SELECT count(*)::int FROM source_revisions WHERE tenant_id=$1) AS revisions`, [qualityTenant]);
   assert.equal(counts.sources, owners.length * sourcesPerOwner);
   assert.equal(counts.revisions, documents.length);
-  return fixture.start();
+  const managed = process.env.D4_QUALITY_MANAGED_INDEX === "1";
+  if (managed) {
+    assert.ok(fixture.ledger);
+    const proof = await rebuildRetrievalIndex(fixture.database, fixture.ledger);
+    assert.equal(proof.projectedRows, counts.sources);
+    console.log("DIANDI-016 managed quality rebuild " + JSON.stringify(proof));
+  }
+  return fixture.start({ enableRetrievalIndex: managed });
 }

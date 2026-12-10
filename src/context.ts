@@ -10,6 +10,7 @@ import type { LifecycleAdmission } from "./lifecycle-admission.ts";
 import { assertConsumerContext } from "./lifecycle-consumers.ts";
 import { ApiError, fingerprint, hash, isRecordDomain, missing, unsupported,
   type PrepareRequest, type RecordDomain, type ValidateRequest } from "./protocol.ts";
+import { readRetrievalGeneration, type RetrievalIndexGate } from "./retrieval-index.ts";
 import type { StoredSource } from "./sources.ts";
 
 const ttlMs = 5 * 60 * 1_000;
@@ -37,6 +38,8 @@ type Metadata = {
   requested_tokens: number;
   truncated: boolean;
   channel?: RankedChannel;
+  index_generation?: string;
+  vector_ranked?: boolean;
 };
 type Bundle = {
   bundle_id: string;
@@ -58,6 +61,8 @@ type Selection = {
   ids?: string[];
   recall?: Recall;
   limit: number;
+  indexGeneration?: string;
+  vectorQuery?: string;
 };
 
 const formalSource = {
@@ -84,13 +89,33 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
   const recall = selection.recall;
   const ranked = recall && (recall.lexical.length > 0 || recall.amountsMl.length > 0 || recall.date !== undefined);
   const date = recall?.date ?? null;
+  const generation = recall?.lexical.length ? selection.indexGeneration : undefined;
+  const vectorQuery = generation === undefined ? undefined : selection.vectorQuery;
+  if (generation !== undefined) {
+    const missingProjection = await client.query(`SELECT 1 FROM retrieval_canonical_input c
+      JOIN sources s USING (tenant_id,owner_id,source_id)
+      JOIN external_bindings b USING (tenant_id,owner_id,source_id,source_version)
+      JOIN external_streams e USING (tenant_id,owner_id,stream_id)
+      WHERE (c.tenant_id,c.owner_id)=($1,$2) AND s.entity_id=$3 AND b.stream_id=ANY($4::text[])
+        AND e.health<>'quarantined' AND NOT EXISTS (SELECT 1 FROM retrieval_projection p
+          WHERE (p.generation_id,p.tenant_id,p.owner_id,p.source_id,p.source_version,p.canonical_sha256)
+            =($5,c.tenant_id,c.owner_id,c.source_id,c.source_version,c.canonical_sha256)) LIMIT 1`,
+    [...scopeValues(grant), selection.entityId, grant.streams, generation]);
+    if (missingProjection.rowCount) throw new ApiError(503, "PLANNED_CHANNEL_UNAVAILABLE", "The retrieval projection is incomplete.", true);
+  }
+  const lexicalText = generation === undefined ? "lower(normalize(r.document#>>'{content,text}', NFKC))" : "p.lexical_text";
   const { rows } = await client.query<Source>(
-    `SELECT s.source_id,s.head_version,r.document,(o.result->>'visibility_generation')::double precision AS generation
+    `${vectorQuery === undefined ? "" : "WITH query_vector AS MATERIALIZED (SELECT retrieval_feature_vector($14::text) AS embedding)"}
+     SELECT s.source_id,s.head_version,r.document,(o.result->>'visibility_generation')::double precision AS generation
        FROM sources s
        JOIN source_revisions r ON (r.tenant_id,r.owner_id,r.source_id,r.version)=(s.tenant_id,s.owner_id,s.source_id,s.head_version)
        JOIN external_bindings b ON (b.tenant_id,b.owner_id,b.source_id,b.source_version)=(s.tenant_id,s.owner_id,s.source_id,s.head_version)
        JOIN external_streams e ON (e.tenant_id,e.owner_id,e.stream_id)=(b.tenant_id,b.owner_id,b.stream_id)
        JOIN operations o ON o.operation_id=r.operation_id
+       ${generation === undefined ? "" : `LEFT JOIN retrieval_projection p
+         ON (p.tenant_id,p.owner_id,p.source_id,p.source_version)=(s.tenant_id,s.owner_id,s.source_id,s.head_version)
+         AND p.generation_id=$13`}
+       ${vectorQuery === undefined ? "" : "CROSS JOIN query_vector"}
        ${ranked ? `CROSS JOIN LATERAL (
          SELECT r.document#>>'{occurred,time_precision}' AS precision, r.document#>>'{occurred,occurred_from}' AS start,
            r.document#>>'{occurred,occurred_to}' AS finish, r.document#>>'{occurred,timezone}' AS zone
@@ -99,7 +124,7 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
          SELECT COALESCE(sum(concept.weight),0) AS lexical_score
          FROM jsonb_to_recordset($11::jsonb) AS concept(alternatives text[], weight integer)
          WHERE EXISTS (SELECT 1 FROM unnest(concept.alternatives) AS term
-           WHERE strpos(lower(normalize(r.document#>>'{content,text}', NFKC)), term) > 0)
+           WHERE strpos(${lexicalText}, term) > 0)
        ) score` : ""}
        WHERE (s.tenant_id,s.owner_id)=($1,$2) AND s.entity_id=$3
          AND s.kind='external_record' AND (${formalSource[selection.domain]}) AND b.stream_id=ANY($4::text[])
@@ -112,7 +137,9 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
          ${ranked ? `AND ($10::date IS NULL OR (${localDayMatch}))
          AND (cardinality($12::numeric[]) = 0 OR (r.document#>>'{content,structured,data,value}')::numeric=ANY($12))
          AND ($10::date IS NOT NULL OR cardinality($12::numeric[]) > 0 OR score.lexical_score > 0)` : ""}
-       ORDER BY ${ranked ? "score.lexical_score DESC," : ""} CASE WHEN $8='occurred' THEN
+       ORDER BY ${ranked ? "score.lexical_score DESC," : ""}
+         ${vectorQuery === undefined ? "" : "retrieval_cosine(p.embedding,query_vector.embedding) DESC NULLS LAST,"}
+         CASE WHEN $8='occurred' THEN
            CASE WHEN r.document#>>'{occurred,time_precision}'='day' THEN
              (r.document#>>'{occurred,occurred_from}')::date::timestamp AT TIME ZONE (r.document#>>'{occurred,timezone}')
            ELSE (r.document#>>'{occurred,occurred_from}')::timestamptz END
@@ -120,7 +147,8 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
        LIMIT $9`,
     [...scopeValues(grant), selection.entityId, grant.streams, selection.exclude?.source_id ?? null,
       selection.exclude?.source_group_id ?? null, selection.ids ?? null, selection.timeBasis ?? "recorded_at", selection.limit,
-      ...(ranked ? [date, JSON.stringify(recall.lexical), recall.amountsMl] : [])],
+      ...(ranked ? [date, JSON.stringify(recall.lexical), recall.amountsMl] : []),
+      ...(generation === undefined ? [] : [generation]), ...(vectorQuery === undefined ? [] : [vectorQuery])],
   );
   return rows;
 }
@@ -154,10 +182,11 @@ function expired(bundle: Bundle): boolean {
   return bundle.expires_at.getTime() <= Date.now();
 }
 
-async function currentSources(client: PoolClient, grant: Grant, bundle: Bundle): Promise<Source[] | undefined> {
+async function currentSources(client: PoolClient, grant: Grant, bundle: Bundle, indexGeneration: string | undefined): Promise<Source[] | undefined> {
   // Existing drinking bundles predate the domain marker.
   const domain = bundle.metadata.domain ?? "hydration";
   if (bundle.lifecycle_invalidated || bundle.snapshot.policy_epoch !== Number(grant.policy_epoch)
+    || bundle.metadata.index_generation !== indexGeneration
     || !grant.entities.includes(bundle.entity_id) || !isRecordDomain(domain) || !grant.domains.includes(domain)) return undefined;
   const refs = bundle.snapshot.dependencies;
   const visible = await sources(client, grant, { entityId: bundle.entity_id, domain, ids: refs.map(ref => ref.id), limit: refs.length });
@@ -183,11 +212,13 @@ function bundleResponse(bundle: Bundle, visible: Source[]) {
     result_status: visible.length ? "ready" : "empty",
     expires_at: bundle.expires_at.toISOString(),
     snapshot: bundle.snapshot,
-    freshness: { read_after_satisfied: true, channels: { [channel ?? "recent"]: "current" } },
+    freshness: { read_after_satisfied: true, channels: { [channel ?? "recent"]: "current",
+      ...(bundle.metadata.vector_ranked ? { vector: "current" } : {}) } },
     budget: { requested_tokens: bundle.metadata.requested_tokens,
       used_tokens: Buffer.byteLength(body.canonical_injection), budget_accounting: "estimate", truncated: bundle.metadata.truncated },
     next_actions: [],
-    coverage: { time_basis: bundle.metadata.time_basis, snapshot_at: bundle.metadata.snapshot_at, resolved_time_range: null },
+    coverage: { time_basis: bundle.metadata.time_basis, snapshot_at: bundle.metadata.snapshot_at, resolved_time_range: null,
+      ...(bundle.metadata.index_generation ? { index_generation: bundle.metadata.index_generation } : {}) },
   };
 }
 
@@ -221,7 +252,7 @@ async function withFreshness<T>(database: Pool, deadlineMs: number, readOnly: bo
 }
 
 export function prepareContext(database: Pool, auth: Credential, key: string, request: PrepareRequest, expectedScope?: Scope,
-  lifecycle?: LifecycleAdmission) {
+  lifecycle?: LifecycleAdmission, retrievalGate?: RetrievalIndexGate) {
   const journal = lifecycle?.journal;
   if (!journal && request.consumer_id) throw unsupported();
   return withFreshness(database, request.deadline_ms, false, lifecycle, async client => {
@@ -232,6 +263,7 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
     await lockOwner(client, grant);
     const consumer = journal ? await assertConsumerContext(client, grant, request.consumer_id, request.turn_ref.session_id, domain) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
+    const indexGeneration = await readRetrievalGeneration(client, retrievalGate);
 
     const scope = [...scopeValues(grant), grant.grant_id];
     const requestHash = fingerprint(request);
@@ -240,7 +272,7 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
     if (prior) {
       if (prior.request_hash !== requestHash) throw new ApiError(409, "IDEMPOTENCY_PAYLOAD_MISMATCH", "The preparation key is already bound.");
       if (expired(prior)) throw bundleExpired();
-      const visible = await currentSources(client, grant, prior);
+      const visible = await currentSources(client, grant, prior, indexGeneration);
       if (!visible) throw invalidated();
       return bundleResponse(prior, visible);
     }
@@ -256,11 +288,12 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
 
     const text = request.current_input.text;
     const recall = domain === "hydration" ? { ...planHydrationQuery(text), date: parseHydrationCalendarDate(text) } : undefined;
-    const channel = recall?.suppressHistory ? undefined : reference_source || recall?.date || (recall?.amountsMl.length ?? 0) > 0 ? "structured"
+    const channel: RankedChannel | undefined = recall?.suppressHistory ? undefined : reference_source || recall?.date || (recall?.amountsMl.length ?? 0) > 0 ? "structured"
       : (recall?.lexical.length ?? 0) > 0 ? "lexical" : undefined;
+    const vectorQuery = indexGeneration !== undefined && channel === "lexical" ? text : undefined;
     const candidates = recall?.suppressHistory ? [] : await sources(client, grant, { entityId: request.about_entity_id, domain,
       timeBasis: request.time_basis, exclude: request.current_input, recall, limit: request.max_items + 1,
-      ids: reference_source ? [reference_source.source_id] : undefined });
+      ids: reference_source ? [reference_source.source_id] : undefined, indexGeneration, vectorQuery });
     if (reference_source) {
       const [target] = candidates;
       if (!target) throw missing();
@@ -285,7 +318,9 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
       bundle_hash: `sha256:${hash(body.canonical_injection)}`, expires_at: new Date(now.getTime() + ttlMs),
       consumer_id: consumer?.consumer_id ?? null, lifecycle_invalidated: false,
       metadata: { ...(domain === "hydration" ? {} : { domain }), time_basis: request.time_basis,
-        snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated, channel },
+        snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated, channel,
+        ...(indexGeneration === undefined ? {} : { index_generation: indexGeneration }),
+        ...(vectorQuery === undefined ? {} : { vector_ranked: true }) },
       snapshot: {
         policy_epoch: Number(grant.policy_epoch),
         visibility_generation: Math.max(0, ...visible.map(source => source.generation)),
@@ -302,13 +337,15 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
   });
 }
 
-export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope, lifecycle?: LifecycleAdmission) {
+export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope,
+  lifecycle?: LifecycleAdmission, retrievalGate?: RetrievalIndexGate) {
   const journal = lifecycle?.journal;
   if (!journal && request.consumer_id) throw unsupported();
   return withFreshness(database, request.deadline_ms, true, lifecycle, async client => {
     const grant = await contextGrant(client, auth, expectedScope);
     const consumer = journal ? await assertConsumerContext(client, grant, request.consumer_id) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
+    const indexGeneration = await readRetrievalGeneration(client, retrievalGate);
     const { rows } = await client.query<Bundle>(`SELECT * FROM context_bundles
       WHERE (tenant_id,owner_id,grant_id)=($1,$2,$3) AND bundle_id=ANY($4::text[])`,
     [...scopeValues(grant), grant.grant_id, request.bundle_ids]);
@@ -319,7 +356,7 @@ export function validateContext(database: Pool, auth: Credential, request: Valid
       if (!bundle || bundle.consumer_id !== (consumer?.consumer_id ?? null)
         || (consumer && consumer.domain !== (bundle.metadata.domain ?? "hydration"))) results.push({ bundle_id, status: "unavailable" });
       else if (expired(bundle)) results.push({ bundle_id, status: "expired", replacement_action: "prepare_new_bundle" });
-      else if (!(await currentSources(client, grant, bundle))) results.push({ bundle_id, status: "invalidated",
+      else if (!(await currentSources(client, grant, bundle, indexGeneration))) results.push({ bundle_id, status: "invalidated",
         reason_codes: ["dependency_changed"], requires_context_reset: true, replacement_action: "prepare_new_bundle" });
       else results.push({ bundle_id, status: "valid", expires_at: bundle.expires_at.toISOString(),
         visibility_generation: bundle.snapshot.visibility_generation });
