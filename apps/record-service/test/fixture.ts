@@ -12,6 +12,8 @@ import pg from "pg";
 import type { Pool } from "pg";
 import { connectDatabase, migrateDatabase } from "../../../src/db.ts";
 import { rebuildRetrievalIndex } from "../../../src/retrieval-index.ts";
+import type { fixtureMemoryRoles } from "../../../test/d4/ordered-worker-fixture.ts";
+import { assertRoleConfiguration, observeRole } from "../../../test/d4/process-limits.ts";
 import type { AgentConfig } from "../src/feedback-agent.ts";
 import { migrateRecordDatabase } from "../src/db.ts";
 import { alice, bob, issuer } from "./issuer.ts";
@@ -47,6 +49,7 @@ function start(entry: URL, env: NodeJS.ProcessEnv, match: RegExp) {
   return {
     ready,
     errors: () => failed,
+    output: () => output,
     async stop() {
       if (child.exitCode !== null || child.signalCode !== null) return;
       child.kill("SIGTERM");
@@ -79,6 +82,10 @@ type NativeChatFixture = { sourceSystemId: string; agentId: string; token: strin
 
 export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: FixtureAccounts,
   lifecycle?: { agentId: string; cleanup: FixtureAccounts; domains?: string[] }, nativeChat?: NativeChatFixture) {
+  const orderedWorker = process.env.MEMORY_FIXTURE_ORDERED_WORKER;
+  assert.ok(orderedWorker === undefined || orderedWorker === "process", "Invalid test ordered worker mode");
+  assertRoleConfiguration();
+  if (process.env.D4_API_CGROUP) assert.equal(orderedWorker, "process", "P0 role limits require the split worker");
   const base = fixtureTarget();
   const admin = new pg.Pool({ connectionString: base.toString(), connectionTimeoutMillis: 2_000 });
   const suffix = randomBytes(6).toString("hex");
@@ -87,7 +94,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   const pools: Pool[] = [];
   const servers: ReturnType<typeof start>[] = [];
   const managedRetrieval = process.env.DIANDI_FIXTURE_RETRIEVAL_INDEX === "1";
-  const ledgerDir = lifecycle || nativeChat || managedRetrieval
+  const ledgerDir = lifecycle || nativeChat || managedRetrieval || orderedWorker
     ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
   const nativeLedgerDir = nativeChat?.evidenceToken ? await realpath(await mkdtemp(join(tmpdir(), "diandi-native-recovery-"))) : undefined;
   t.after(async () => {
@@ -237,11 +244,15 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     await rebuildRetrievalIndex(memoryOwner, ledgerDir);
   }
   function startMemory(port: string, workerIntervalMs?: number) {
-    const entry = workerIntervalMs === undefined ? "../../../src/main.ts" : "../../../test/contract/server-child.ts";
-    const portSettings = workerIntervalMs === undefined ? { MEMORY_PORT: port }
-      : { MEMORY_FIXTURE_PORT: port, MEMORY_FIXTURE_INTERVAL: String(workerIntervalMs) };
+    const fixtureServer = Boolean(orderedWorker) || workerIntervalMs !== undefined;
+    const entry = fixtureServer ? "../../../test/contract/server-child.ts" : "../../../src/main.ts";
+    const portSettings = fixtureServer ? { MEMORY_FIXTURE_PORT: port, MEMORY_FIXTURE_INTERVAL: String(workerIntervalMs ?? 25) }
+      : { MEMORY_PORT: port };
     const server = start(new URL(entry, import.meta.url), {
       MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
+      ...(orderedWorker ? { MEMORY_FIXTURE_ORDERED_WORKER: orderedWorker,
+        D4_API_CGROUP: process.env.D4_API_CGROUP, D4_WORKER_CGROUP: process.env.D4_WORKER_CGROUP,
+        D4_POSTGRES_CGROUP: process.env.D4_POSTGRES_CGROUP } : {}),
       ...(ledgerDir ? { MEMORY_CONTROL_LEDGER_DIR: ledgerDir } : {}),
       ...(managedRetrieval ? { MEMORY_ENABLE_RETRIEVAL_INDEX: "1" } : {}),
       ...(nativeLedgerDir ? { MEMORY_NATIVE_RECOVERY_LEDGER_DIR: nativeLedgerDir } : {}),
@@ -251,8 +262,22 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     servers.push(server);
     return server;
   }
+  async function observeMemoryRoles(server: ReturnType<typeof start>) {
+    if (!orderedWorker) return;
+    const line = /^Memory fixture roles (.+)$/m.exec(server.output());
+    assert.ok(line, "Memory API did not report its ordered worker identity");
+    const roles = JSON.parse(line[1]!) as NonNullable<Awaited<ReturnType<typeof fixtureMemoryRoles>>>;
+    if (!process.env.D4_POSTGRES_CGROUP) return roles;
+    const probe = await admin.connect();
+    try {
+      const { pid } = (await probe.query<{ pid: number }>("SELECT pg_backend_pid() AS pid")).rows[0]!;
+      const postgresLimits = await observeRole("D4_POSTGRES_CGROUP", pid);
+      return { ...roles, postgresPid: pid, postgresLimits };
+    } finally { probe.release(); }
+  }
   let memory = startMemory("0");
   const memoryUrl = await memory.ready;
+  let roleProof = await observeMemoryRoles(memory);
   function startProduct(port: string) {
     const server = start(new URL("../src/main.ts", import.meta.url), {
       RECORD_DATABASE_URL: api.url, RECORD_PORT: port, RECORD_AUTH_CONFIG: JSON.stringify(local.config),
@@ -280,6 +305,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   return {
     issuer: local, tokens: { a: local.token(alice.subject), b: local.token(bob.subject) },
     memoryTokens, lifecycleControls, productOwner, productApi, productAudit, memoryAudit, productUrl, memoryUrl,
+    memoryRoles: () => roleProof,
     record: request(productUrl), memory: request(memoryUrl),
     async restartProduct() {
       await product.stop();
@@ -290,6 +316,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     async restartMemory(workerIntervalMs?: number) {
       memory = startMemory(new URL(memoryUrl).port, workerIntervalMs);
       assert.equal(await memory.ready, memoryUrl);
+      roleProof = await observeMemoryRoles(memory);
     },
     async startWorker() {
       const delivery = start(new URL("../src/worker.ts", import.meta.url), {

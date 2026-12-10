@@ -1,11 +1,16 @@
-import type { Pool } from "pg";
+import { setTimeout as delay } from "node:timers/promises";
+import type { Pool, PoolClient } from "pg";
 import { transaction } from "./db.ts";
 import { ControlJournal, controlJournalCheckpoint } from "./lifecycle-journal.ts";
 import { applyLifecycleIntent } from "./lifecycle-operations.ts";
+import { coordinatorIdentity, lifecycleLock, workerDrained, type CoordinatorIdentity } from "./ordered-import-fence.ts";
 import { ApiError } from "./protocol.ts";
 
 export type LifecycleAdmission = {
   journal?: ControlJournal;
+  orderedWorkerCoordinator(): Promise<CoordinatorIdentity>;
+  drainOrderedWorker(): Promise<void>;
+  withdrawOrderedWorkerAdmission(): void;
   run<T>(handler: () => Promise<T>): Promise<T>;
   close(): Promise<void>;
 };
@@ -13,19 +18,45 @@ export type LifecycleAdmission = {
 export type RecoveryAdmission = { journalCheckpointSha256?: string; nativeCheckpointSha256?: string };
 
 const unavailable = () => new ApiError(503, "LIFECYCLE_RECOVERY_UNAVAILABLE", "Memory lifecycle recovery could not be verified.", true);
+const admissionLock = "hashtextextended(current_schema()::text, 4319)";
 
 export async function openLifecycle(database: Pool, directory: string | undefined, recovery?: RecoveryAdmission): Promise<LifecycleAdmission> {
   const expectedCheckpoint = recovery?.journalCheckpointSha256;
   if (recovery && (!directory || !expectedCheckpoint || !/^[a-f0-9]{64}$/.test(expectedCheckpoint))) throw unavailable();
   const connection = await database.connect();
+  let admission: PoolClient | undefined;
   let held = false;
-  const markLost = () => { held = false; };
+  let released = false;
+  let active = false;
+  let tail = Promise.resolve();
+  const markLost = () => {
+    held = false;
+    if (active) void tail.then(releaseLease);
+  };
+  const releaseLease = () => {
+    if (released) return;
+    held = false;
+    released = true;
+    connection.off("error", markLost);
+    connection.release(true);
+    admission?.off("error", markLost);
+    admission?.release(true);
+  };
   connection.on("error", markLost);
-  const key = "hashtextextended(current_schema()::text, 4317)";
   try {
     const lease = directory ? "pg_try_advisory_lock" : "pg_try_advisory_lock_shared";
-    held = (await connection.query<{ owned: boolean }>(`SELECT ${lease}(${key}) AS owned`)).rows[0]?.owned === true;
+    held = (await connection.query<{ owned: boolean }>(`SELECT ${lease}(${lifecycleLock}) AS owned`)).rows[0]?.owned === true;
     if (!held) throw unavailable();
+    // Keep draining requests fenced on a separate session if the coordinator connection alone is lost.
+    if (directory) {
+      admission = await database.connect();
+      admission.on("error", markLost);
+    }
+    const acquireAdmission = { text: `SELECT ${lease}(${admissionLock}) AS owned`, query_timeout: 1_000 };
+    const draining = (await (admission ?? connection).query<{ owned: boolean }>(acquireAdmission)).rows[0]?.owned;
+    if (!held || !draining) throw unavailable();
+    // The exclusive lease may have just moved from an exited API whose worker transaction still holds its fence.
+    if (!await workerDrained(connection)) throw unavailable();
     const identity = (await connection.query<{ journal_id: string }>("SELECT journal_id FROM lifecycle_storage WHERE active")).rows[0];
     if (identity && !directory) throw unavailable();
     // A restored cluster must already be bound to the independent journal in its backup.
@@ -55,12 +86,30 @@ export async function openLifecycle(database: Pool, directory: string | undefine
       if (!held) throw unavailable();
     }
     await reconcile(expectedCheckpoint);
-    let tail = Promise.resolve();
+    active = true;
     return {
       ...(journal ? { journal } : {}),
+      async orderedWorkerCoordinator() {
+        if (!journal || !held) throw unavailable();
+        return coordinatorIdentity(connection);
+      },
+      async drainOrderedWorker() {
+        const deadline = performance.now() + 1_000;
+        try {
+          while (held && performance.now() < deadline) {
+            if (await workerDrained(connection)) return;
+            await delay(20);
+          }
+        } catch {
+          // Fall through to the same fail-closed state if the database cannot prove rollback.
+        }
+        releaseLease();
+        throw unavailable();
+      },
+      withdrawOrderedWorkerAdmission: releaseLease,
       async run<T>(handler: () => Promise<T>) {
+        if (!held) throw unavailable();
         if (!journal) {
-          if (!held) throw unavailable();
           return handler();
         }
         const prior = tail;
@@ -69,20 +118,27 @@ export async function openLifecycle(database: Pool, directory: string | undefine
         await prior;
         try {
           await reconcile();
-          return await handler();
+          const result = await handler();
+          if (!held) throw unavailable();
+          try {
+            const confirm = { text: "SELECT 1", query_timeout: 1_000 };
+            await connection.query(confirm);
+          } catch {
+            markLost();
+            throw unavailable();
+          }
+          if (!held) throw unavailable();
+          return result;
         } finally { turn.resolve(); }
       },
       async close() {
         await tail;
-        connection.off("error", markLost);
-        held = false;
         // Closing this dedicated connection releases the mode lease, including after partial startup.
-        connection.release(true);
+        releaseLease();
       },
     };
   } catch (error) {
-    connection.off("error", markLost);
-    connection.release(true);
+    releaseLease();
     throw error;
   }
 }

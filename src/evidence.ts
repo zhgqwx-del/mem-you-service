@@ -4,6 +4,7 @@ import { authorize, canSee, scopeValues, type Credential, type Descriptor, type 
 import { transaction } from "./db.ts";
 import type { LifecycleAdmission } from "./lifecycle-admission.ts";
 import { ApiError, missing, NATIVE_CHAT_DOMAIN, type EvidenceRequest, type ReadAfter } from "./protocol.ts";
+import { readRetrievalGeneration, type RetrievalIndexGate } from "./retrieval-index.ts";
 import type { StoredSource } from "./sources.ts";
 
 type Current = Descriptor & { head_version: string; document: StoredSource };
@@ -85,7 +86,8 @@ async function project(client: PoolClient, grant: Grant, request: EvidenceReques
   return { results, tracking_status: "uncontrolled", freshness: { read_after_satisfied: true } };
 }
 
-export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest, lifecycle?: LifecycleAdmission) {
+export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest, lifecycle?: LifecycleAdmission,
+  retrievalIndex?: RetrievalIndexGate) {
   const deadline = performance.now() + request.deadline_ms;
   const timeout = () => new ApiError(504, "FRESHNESS_TIMEOUT", "The requested source state did not become available before the deadline.", true);
   const observe = async () => {
@@ -96,7 +98,13 @@ export async function readEvidence(database: Pool, auth: Credential, request: Ev
         throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Use the registered context for this reader.");
       }
       if (!(await readReady(client, grant, request.read_after))) return undefined;
-      return project(client, grant, request);
+      const evidence = await project(client, grant, request);
+      // A restored known source can carry a pre-correction version until the external stream and generation are verified.
+      if (retrievalIndex?.recoveryCheckpoint && (retrievalIndex.required || retrievalIndex.expectedGeneration)
+        && evidence.results.some(result => result.status !== "NOT_FOUND_OR_NOT_VISIBLE")) {
+        await readRetrievalGeneration(client, retrievalIndex);
+      }
+      return evidence;
     }, true);
   };
   do {

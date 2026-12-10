@@ -9,6 +9,7 @@ import { ControlJournal, controlJournalCheckpoint } from "../../../src/lifecycle
 import type { RecoveryAdmission } from "../../../src/lifecycle-admission.ts";
 import { startMemoryServer } from "../../../src/main.ts";
 import { hash } from "../../../src/protocol.ts";
+import { fixtureMemoryRoles, fixtureOrderedWorker, placeFixtureMemoryApi } from "../../../test/d4/ordered-worker-fixture.ts";
 import { clusterManifest, copyColdCluster, postgresTools } from "../../../test/d4/postgres-cold-copy.ts";
 import { alice, bob } from "./issuer.ts";
 
@@ -38,6 +39,7 @@ async function exchange<T>(message: object): Promise<T | "stop"> {
 }
 
 test("DIANDI-012 independently restores and audits PostgreSQL chat controls", { timeout: 170_000 }, async () => {
+  await placeFixtureMemoryApi();
   const native = JSON.parse(process.env.DIANDI_TEST_NATIVE_JSON ?? "") as {
     agentId: string; sourceSystemId: string; token: string; controlToken: string;
   };
@@ -60,15 +62,19 @@ test("DIANDI-012 independently restores and audits PostgreSQL chat controls", { 
     return url.href;
   }
   async function open(recovery?: RecoveryAdmission) {
-    const pool = connectDatabase(roleUrl(runtimeRole), schema);
+    const connectionString = roleUrl(runtimeRole);
+    const pool = connectDatabase(connectionString, schema);
+    let listener: Awaited<ReturnType<typeof startMemoryServer>> | undefined;
     try {
-      const listener = await startMemoryServer({ database: pool, port: 0, workerIntervalMs: 0, enableNativeChat: true,
-        controlLedgerDirectory: ledger, recovery });
+      listener = await startMemoryServer({ database: pool, port: 0, workerIntervalMs: 0, enableNativeChat: true,
+        controlLedgerDirectory: ledger, recovery, orderedImportWorker: fixtureOrderedWorker(connectionString, schema) });
+      const limits = await fixtureMemoryRoles(listener);
       runtime = pool;
       server = listener;
-      return listener.url;
+      return { url: listener.url, ...(limits ? { roles: { ...limits,
+        postgresPid: cluster!.pid, postgresLimits: cluster!.limits } } : {}) };
     } catch (error) {
-      await pool.end();
+      try { await listener?.close(); } finally { await pool.end(); }
       throw error;
     }
   }
@@ -151,7 +157,7 @@ test("DIANDI-012 independently restores and audits PostgreSQL chat controls", { 
     } finally { await operator.end(); }
     connectAudit();
     await assert.rejects(audit!.query("UPDATE grants SET revoked=true"), { code: "42501" });
-    const setup = await exchange<{ kind: string; cases: Conversation[] }>({ kind: "ready", url: await open() });
+    const setup = await exchange<{ kind: string; cases: Conversation[] }>({ kind: "ready", ...await open() });
     if (setup === "stop") return;
     assert.equal(setup.kind, "backup");
     const { cases } = setup;
@@ -165,7 +171,7 @@ test("DIANDI-012 independently restores and audits PostgreSQL chat controls", { 
     const manifest = await clusterManifest(backupData);
     cluster = await tools.start(liveData);
     connectAudit();
-    const proveOpen = await exchange<{ kind: string }>({ kind: "backed-up", url: await open(), snapshot: manifest });
+    const proveOpen = await exchange<{ kind: string }>({ kind: "backed-up", ...await open(), snapshot: manifest });
     if (proveOpen === "stop") return;
     assert.equal(proveOpen.kind, "prove-open");
     await assertBeforeControls(cases);
@@ -205,11 +211,11 @@ test("DIANDI-012 independently restores and audits PostgreSQL chat controls", { 
     await assert.rejects(open({ journalCheckpointSha256: "0".repeat(64) }), { code: "LIFECYCLE_RECOVERY_UNAVAILABLE" });
     await assertBeforeControls(cases);
 
-    const recoveredUrl = await open({ journalCheckpointSha256: afterControls });
+    const recovered = await open({ journalCheckpointSha256: afterControls });
     await assertControls(cases);
     const replay = await post("/v1/native-chat:control", native.controlToken, revocation, revocation.control_event_id);
     assert.equal(replay.payload.operation_id, revokedReceipt.payload.operation_id);
-    const restored = await exchange<{ kind: string; unaffected: Delivery }>({ kind: "restored", url: recoveredUrl });
+    const restored = await exchange<{ kind: string; unaffected: Delivery }>({ kind: "restored", ...recovered });
     if (restored === "stop") return;
     assert.equal(restored.kind, "verify-restored");
     await assertUnaffected(restored.unaffected);

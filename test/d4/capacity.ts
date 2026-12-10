@@ -1,13 +1,15 @@
 import assert from "node:assert/strict";
 import { createHash, randomUUID } from "node:crypto";
 import { mkdtemp, rm } from "node:fs/promises";
-import { arch, cpus, platform, release, tmpdir, totalmem } from "node:os";
+import { arch, cpus, loadavg, platform, release, tmpdir, totalmem } from "node:os";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { connectDatabase, migrateDatabase } from "../../src/db.ts";
 import { startMemoryServer } from "../../src/main.ts";
+import { rebuildRetrievalIndex } from "../../src/retrieval-index.ts";
 import { agent, anchorId, externalSystem, hydration, input, owners, preload, seed, sourceId, tenant,
   type Owner } from "./capacity-data.ts";
+import { launchMemoryProcess } from "./memory-process.ts";
 
 const standard = { warmupSeconds: 300, formalSeconds: 600, coldRounds: 20 };
 
@@ -22,6 +24,11 @@ const config = {
   coldRounds: setting("D4_CAP_COLD_ROUNDS", standard.coldRounds),
 };
 assert(config.formalSeconds > 0, "Capacity formal duration must be positive");
+const managed = process.env.D4_CAP_MANAGED_INDEX === "1";
+const split = process.env.D4_CAP_SEPARATE_IMPORT === "1";
+const queryText = managed ? "查一下容量验证的饮水记录。" : "最近一次饮水记录是多少？";
+let generation: Awaited<ReturnType<typeof rebuildRetrievalIndex>> | undefined;
+const managedReads: Record<string, { verified: number; mismatched: number }> = {};
 
 type Http = { status: number; body: Record<string, unknown> };
 type Sample = { at: number; status: number; outcome: string; queueMs: number; timeMs: number; totalMs: number; pool: Owner["pool"]; cold: boolean };
@@ -131,12 +138,20 @@ async function read(plan: Plan, scheduled: number, identity: string) {
   const prepared = await call("prepare", paths.prepare, owner, owner.reader, scheduled, { key: session, cold: plan.cold, data: {
     turn_ref: { session_id: session, turn_id: "turn-" + identity },
     consumer_id: session, purpose: "respond_to_record", about_entity_id: owner.entity,
-    current_input: { text: "最近一次饮水记录是多少？" }, domains: [hydration], time_basis: "recorded_at",
+    current_input: { text: queryText }, domains: [hydration], time_basis: "recorded_at",
     ...(plan.index % 20 === 0 ? { read_after: { external_barriers: [{ stream_id: owner.stream, through_seq: owner.count - 1 }] } } : {}),
     max_items: 5, token_budget: 2_000,
   } });
   if (!success(prepared)) return;
   const items = prepared.body.items as { source_refs: { source_id: string }[] }[] | undefined;
+  if (generation && prepared.body.result_status !== "degraded") {
+    const coverage = prepared.body.coverage as { index_generation?: string } | undefined;
+    const freshness = prepared.body.freshness as { channels?: Record<string, string> } | undefined;
+    const counts = managedReads[phase] ??= { verified: 0, mismatched: 0 };
+    if (coverage?.index_generation === generation.generationId && freshness?.channels?.vector === "current"
+      && prepared.body.result_status === "ready" && (items?.length ?? 0) > 0) counts.verified++;
+    else counts.mismatched++;
+  }
   for (const item of items ?? []) {
     if (item.source_refs.some(reference => !reference.source_id.startsWith(owner.id + "-source-"))) wrongOwner++;
   }
@@ -230,8 +245,9 @@ async function run(phaseName: "warmup" | "formal", seconds: number) {
   const cpu = process.cpuUsage();
   const startedAt = new Date().toISOString();
   const start = performance.now() + 50;
-  const cpuFractions: number[] = [];
-  const timer = setInterval(() => { cpuFractions.push(process.cpuUsage(cpu).user + process.cpuUsage(cpu).system); }, 10_000);
+  let cpuSamples = 0;
+  const startedLoad = loadavg();
+  const timer = setInterval(() => { cpuSamples++; }, 10_000);
   try {
     // Planned arrivals never await the preceding request. Only a write that must match its
     // owner's previous CAS / stream coordinates queues behind that owner's preceding write.
@@ -249,10 +265,11 @@ async function run(phaseName: "warmup" | "formal", seconds: number) {
   } finally {
     clearInterval(timer);
     const elapsed = performance.now() - start;
-    phaseTimings[phaseName] = { startedAt, elapsedSeconds: round(elapsed / 1_000),
-      nodeCpuSeconds: round((process.cpuUsage(cpu).user + process.cpuUsage(cpu).system) / 1_000_000),
+    const consumed = process.cpuUsage(cpu);
+    phaseTimings[phaseName] = { startedAt, elapsedSeconds: round(elapsed / 1_000), startedLoad, endedLoad: loadavg(),
+      nodeCpuSeconds: round((consumed.user + consumed.system) / 1_000_000),
       planSha256: createHash("sha256").update(JSON.stringify(plans.map(({ at, owner, kind }) => [at, owner.id, kind]))).digest("hex"),
-      plannedReads: seconds * 5, plannedWrites: seconds * 2, cpuSamples: cpuFractions.length };
+      plannedReads: seconds * 5, plannedWrites: seconds * 2, cpuSamples };
   }
 }
 
@@ -264,10 +281,18 @@ assert(/^\/postgres$|^\/[a-z0-9_]*test[a-z0-9_]*$/.test(inputDatabase.pathname),
 const schema = "d4_cap_" + randomUUID().replaceAll("-", "");
 const database = connectDatabase(inputDatabase.toString(), schema);
 const ledger = await mkdtemp(join(tmpdir(), "d4-cap-ledger-"));
-let memory: Awaited<ReturnType<typeof startMemoryServer>> | undefined;
+let memory: Pick<Awaited<ReturnType<typeof startMemoryServer>>, "close" | "url"> | undefined;
+const processSessions: Array<Awaited<ReturnType<typeof launchMemoryProcess>>> = [];
 
 async function start() {
-  memory = await startMemoryServer({ database, port: 0, controlLedgerDirectory: ledger });
+  if (split) {
+    const running = await launchMemoryProcess({ databaseUrl: inputDatabase.toString(), schema, ledger, managedIndex: managed });
+    processSessions.push(running);
+    memory = { url: running.url, async close() { assert.equal(await running.stop(), 0, "Memory process shutdown failed"); } };
+  } else {
+    memory = await startMemoryServer({ database, port: 0, controlLedgerDirectory: ledger,
+      ...(generation ? { retrievalIndex: { required: true, expectedGeneration: generation.generationId } } : {}) });
+  }
   origin = memory.url;
 }
 try {
@@ -280,8 +305,24 @@ try {
   assert(statistics);
   const { count, source_bytes } = statistics;
   assert.equal(count, 120_000);
-  const baseline = (await database.query("SELECT version(), current_setting('shared_buffers') AS shared_buffers, current_setting('max_connections') AS max_connections")).rows[0];
+  const baseline = (await database.query(`SELECT version(), current_setting('shared_buffers') AS shared_buffers,
+    current_setting('max_connections') AS max_connections, current_setting('work_mem') AS work_mem,
+    current_setting('fsync') AS fsync, current_setting('synchronous_commit') AS synchronous_commit`)).rows[0];
   console.log(JSON.stringify({ capacityPreload: count, loadedSeconds, settings: config }));
+  let index: object | undefined;
+  if (managed) {
+    const rebuildStarted = performance.now();
+    generation = await rebuildRetrievalIndex(database, ledger);
+    const rebuiltSeconds = round((performance.now() - rebuildStarted) / 1_000);
+    assert.equal(generation.projectedRows, count - owners.length, "Only external hydration sources should be projected");
+    await database.query("ANALYZE retrieval_projection");
+    const [projection] = (await database.query(`SELECT representation,
+      pg_total_relation_size('retrieval_projection')::double precision AS "projectionBytes"
+      FROM index_generation WHERE singleton AND state='active'`)).rows;
+    assert.equal(projection?.representation, "nfkc-char-bigram-96-v1");
+    index = { ...generation, ...projection, rebuiltSeconds };
+    console.log(JSON.stringify({ capacityManagedIndex: index }));
+  }
   await start();
   await run("warmup", config.warmupSeconds);
   console.log(JSON.stringify({ capacityPhase: "warmup_done", settings: config }));
@@ -306,11 +347,20 @@ try {
   assert.equal(formalWrites.length, config.formalSeconds * 2);
   const coldReads = measurements.get("cold/prepare") ?? [];
   assert.equal(coldReads.length, config.coldRounds * 5);
+  const topology = split ? {
+    runnerPid: process.pid,
+    postgresPid: Number(process.env.D4_CAP_POSTGRES_PID),
+    memory: processSessions.map(item => ({ apiPid: item.pid, workerPids: item.observedWorkerPids(), limits: item.limits })),
+  } : undefined;
 
   console.log("D4 capacity report " + JSON.stringify({
-    mode: "local hydration service with control ledger; no full P0 certification",
+    mode: split ? "separate API, ordered import worker, PostgreSQL and load generator" : "local hydration service with control ledger; no full P0 certification",
     host: { platform: platform(), release: release(), arch: arch(), cpu: cpus()[0]?.model, logicalCpu: cpus().length,
-      ramGiB: round(totalmem() / 2 ** 30), postgres: baseline, node: process.version, nodePeakRssKiB: process.resourceUsage().maxRSS },
+      ramGiB: round(totalmem() / 2 ** 30), postgres: baseline, node: process.version, nodePeakRssKiB: process.resourceUsage().maxRSS,
+      nodeResourceScope: split ? "load generator" : "load generator and Memory server" },
+    ...(topology ? { topology } : {}),
+    query: { text: queryText, readBarrierEvery: 20, maxItems: 5, tokenBudget: 2_000 },
+    ...(index ? { index, managedReads } : {}),
     corpus: { seed, count, loadedSeconds, sourceBytes: Number(source_bytes), owners: { warm: 95, reservedCold: 5, heavy: 2 },
       shape: "synthetic hydration, one entity; 40–200 Chinese characters in source plus hydration fields; schema-level preload" },
     config, targets: { readRps: 5, writeRps: 2, prepareP95Ms: 800, prepareP99Ms: 1_500, syncP95Ms: 250,
@@ -327,11 +377,14 @@ try {
     mixedReservedFollowUpReads: summarize(formalReads.filter(row => row.pool === "reserved" && !row.cold)),
     cold: { appRestartRounds: config.coldRounds, firstReads: coldReads.length,
       elapsedSeconds: round((performance.now() - coldStarted) / 1_000),
-      scope: "recreated Memory HTTP service and fresh context identity per round; PG was not cold; no embedding cache" },
+      scope: split ? "restarted API and worker OS processes, fresh context identity; PostgreSQL remained warm"
+        : "recreated Memory HTTP service and fresh context identity per round; PG was not cold; no application embedding cache",
+      reservedOwners: owners.filter(owner => owner.pool === "reserved").map(owner => owner.id) },
     wrongOwner, paidModelCalls: 0,
-    limitations: ["shared local host", "single Node process contains HTTP server and open-arrival client",
+    limitations: ["shared local host", ...(split ? [] : ["single Node process contains HTTP server and open-arrival client"]),
       "on-demand registrations and bundle validations measured separately", "stateless test client; no Agent host ACK workload",
-      "no embedding, vector search, or extraction", "no claim about production capacity or cold disk"],
+      managed ? "local SQL character embeddings; no external embedding or extraction" : "no embedding, vector search, or extraction",
+      "no claim about production capacity or cold disk"],
   }));
 } finally {
   try {

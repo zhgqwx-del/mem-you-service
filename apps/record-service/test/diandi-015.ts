@@ -11,6 +11,7 @@ import { ControlJournal, controlJournalCheckpoint } from "../../../src/lifecycle
 import { startMemoryServer } from "../../../src/main.ts";
 import { nativeRecoveryCheckpoint } from "../../../src/native-chat-recovery.ts";
 import { hash } from "../../../src/protocol.ts";
+import { fixtureMemoryRoles, fixtureOrderedWorker, placeFixtureMemoryApi } from "../../../test/d4/ordered-worker-fixture.ts";
 import { clusterManifest, copyColdCluster, postgresTools } from "../../../test/d4/postgres-cold-copy.ts";
 import { alice, bob } from "./issuer.ts";
 
@@ -40,6 +41,7 @@ async function exchange<T extends { kind: string }>(message: object, kind: T["ki
 }
 
 test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission and original correction order", { timeout: 205_000 }, async () => {
+  await placeFixtureMemoryApi();
   const native = JSON.parse(process.env.DIANDI_TEST_NATIVE_JSON ?? "") as {
     agentId: string; sourceSystemId: string; token: string; controlToken: string; evidenceToken: string;
   };
@@ -61,13 +63,22 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
   }
   async function open(interval = 20, recovery?: RecoveryAdmission) {
     assert.equal(server, undefined);
-    const pool = connectDatabase(roleUrl(runtimeRole), schema);
+    const connectionString = roleUrl(runtimeRole);
+    const pool = connectDatabase(connectionString, schema);
+    let listener: Awaited<ReturnType<typeof startMemoryServer>> | undefined;
     try {
-      server = await startMemoryServer({ database: pool, port: 0, workerIntervalMs: interval, enableNativeChat: true,
-        enableNativeChatDerivation: true, controlLedgerDirectory: ledger, nativeRecoveryDirectory: correctionLedger, recovery });
+      listener = await startMemoryServer({ database: pool, port: 0, workerIntervalMs: interval, enableNativeChat: true,
+        enableNativeChatDerivation: true, controlLedgerDirectory: ledger, nativeRecoveryDirectory: correctionLedger, recovery,
+        orderedImportWorker: fixtureOrderedWorker(connectionString, schema) });
+      const limits = await fixtureMemoryRoles(listener);
       runtime = pool;
-      return server.url;
-    } catch (error) { await pool.end(); throw error; }
+      server = listener;
+      return { url: listener.url, ...(limits ? { roles: { ...limits,
+        postgresPid: cluster!.pid, postgresLimits: cluster!.limits } } : {}) };
+    } catch (error) {
+      try { await listener?.close(); } finally { await pool.end(); }
+      throw error;
+    }
   }
   async function close() {
     const listener = server, connection = runtime;
@@ -146,7 +157,7 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
         VALUES ($1,$2,$3,$4,ARRAY['native_chat.control'])`, [hash(native.controlToken), ...scope, native.agentId]);
     } finally { await operator.end(); }
     audit = connectDatabase(roleUrl(auditRole), schema);
-    const backup = await exchange<Backup>({ kind: "ready", url: await open() }, "backup");
+    const backup = await exchange<Backup>({ kind: "ready", ...await open() }, "backup");
     if (!backup) return;
     const { baseline } = backup;
     const [main, deleted, revoked, unrelated, delayed] = baseline;
@@ -158,7 +169,7 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
     const manifest = await clusterManifest(backupData);
     cluster = await tools.start(liveData);
     audit = connectDatabase(roleUrl(auditRole), schema);
-    const apply = await exchange<Apply>({ kind: "backed-up", url: await open(0), snapshot: manifest }, "apply");
+    const apply = await exchange<Apply>({ kind: "backed-up", ...await open(0), snapshot: manifest }, "apply");
     if (!apply) return;
     const [winner, competitor] = apply.orderedCorrections;
     const pending = [...apply.orderedCorrections, ...apply.controlledCorrections];
@@ -166,13 +177,13 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
     assert.ok((await job(winner))!.sequence < (await job(competitor))!.sequence);
     for (const delivery of apply.unsent) assert.equal(await source(delivery), undefined);
     await close();
-    const serviceUrl = await open();
+    const active = await open();
     await afterJobs(pending);
     assert.equal((await job(winner))?.status, "applied");
     assert.equal((await job(competitor))?.status, "conflict");
     const winningBeforeRestore = await read(main.sessionId, 2);
     assert.equal(winningBeforeRestore.status, 200);
-    const revoke = await exchange({ kind: "applied", url: serviceUrl }, "revoke");
+    const revoke = await exchange({ kind: "applied", ...active }, "revoke");
     if (!revoke) return;
     const revokedInput = { control_event_id: "d15-revoke", control_position: "d15-revoke", control_kind: "access_revoked",
       control_generation: 1, source_system_id: native.sourceSystemId, conversation_id: revoked.sessionId };
@@ -182,7 +193,7 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
     assert.equal(await controlCount(), 2);
     for (const entry of [deleted, revoked]) assert.equal((await read(entry.sessionId, 2)).status, 404);
     await close();
-    const restore = await exchange<Restore>({ kind: "controlled", url: await open(0) }, "restore");
+    const restore = await exchange<Restore>({ kind: "controlled", ...await open(0) }, "restore");
     if (!restore) return;
     const { notDerived } = restore;
     assert.equal((await job(notDerived))?.status, "pending");
@@ -209,7 +220,7 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
     await assert.rejects(open());
     await assert.rejects(open(20, { journalCheckpointSha256 }));
     await assert.rejects(open(20, { journalCheckpointSha256, nativeCheckpointSha256: "0".repeat(64) }));
-    const restoredUrl = await open(20, { journalCheckpointSha256, nativeCheckpointSha256 });
+    const restored = await open(20, { journalCheckpointSha256, nativeCheckpointSha256 });
     assert.equal(await controlCount(), 2);
     const recoveryHeaders = { "x-diandi-recovery-checkpoint": nativeCheckpointSha256 };
     const recoveryRequest = { source_system_id: native.sourceSystemId };
@@ -250,7 +261,7 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
       assert.equal(await source(competitor), undefined);
     }
     await assertClosed();
-    const held = await exchange({ kind: "restored-closed", url: restoredUrl, nativeCheckpoint: nativeCheckpointSha256 }, "proof-still-closed");
+    const held = await exchange({ kind: "restored-closed", ...restored, nativeCheckpoint: nativeCheckpointSha256 }, "proof-still-closed");
     if (!held) return;
     await assertClosed();
     const partial = await exchange({ kind: "still-closed" }, "restart-partial");
@@ -259,7 +270,7 @@ test("DIANDI-015 independently audits PostgreSQL rollback, recovery admission an
     await close();
     const partiallyRestored = await open(20, { journalCheckpointSha256, nativeCheckpointSha256 });
     await assertClosed(true);
-    const finished = await exchange({ kind: "partial-still-closed", url: partiallyRestored }, "verify-restored");
+    const finished = await exchange({ kind: "partial-still-closed", ...partiallyRestored }, "verify-restored");
     if (!finished) return;
     const recovered = await read(main.sessionId, 2);
     assert.equal(recovered.status, 200);

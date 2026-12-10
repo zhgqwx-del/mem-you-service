@@ -147,8 +147,14 @@ export async function environment(t: TestContext, options: { lifecycle?: boolean
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (done) => child.once("close", (code, signal) => done({ code, signal })),
     );
-    const ready = new Promise<string>((done, reject) => {
-      child.once("message", (message) => done(String(message)));
+    const ready = new Promise<{ url: string; apiPid?: number; workerPid?: number }>((done, reject) => {
+      child.once("message", (message) => {
+        if (typeof message === "string") done({ url: message });
+        else if (message && typeof message === "object" && "url" in message && "apiPid" in message && "workerPid" in message
+          && typeof message.url === "string" && typeof message.apiPid === "number" && typeof message.workerPid === "number") {
+          done({ url: message.url, apiPid: message.apiPid, workerPid: message.workerPid });
+        } else reject(new Error("Invalid Memory test readiness message"));
+      });
       child.once("error", reject);
       child.once("close", () => reject(new Error("Memory exited before startup: " + stderr)));
     });
@@ -158,7 +164,7 @@ export async function environment(t: TestContext, options: { lifecycle?: boolean
       try { await exited; } finally { clearTimeout(timer); }
     };
     servers.push({ stop });
-    const origin = await ready;
+    const { url: origin, apiPid, workerPid } = await ready;
     async function request(route: string, options: { token?: string | null; key?: string; body?: unknown; epoch?: string; raw?: string;
       headers?: Record<string, string> } = {}) {
       const headers: Record<string, string> = { ...options.headers };
@@ -180,7 +186,7 @@ export async function environment(t: TestContext, options: { lifecycle?: boolean
     const get = (operation: string, token = reader) => request("/v1/operations/" + operation, { token });
     const evidence = (refs: Array<{kind: "source"; id: string; version?: number}>, options: object = {}, token = reader) =>
       request("/v1/evidence:batchGet", { token, body: { refs, projection: "structured", ...options } });
-    return { origin, request, put, get, evidence, exited, stop };
+    return { origin, apiPid, workerPid, request, put, get, evidence, exited, stop };
   }
 
   async function count(table: "operations" | "source_revisions" | "inbox") {

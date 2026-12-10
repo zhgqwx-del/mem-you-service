@@ -7,6 +7,7 @@ import { isAbsolute, join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { promisify } from "node:util";
 import { connectDatabase } from "../../src/db.ts";
+import { observeRole, roleCgroup } from "./process-limits.ts";
 
 const run = promisify(execFile);
 
@@ -43,8 +44,12 @@ async function unusedPort() {
 async function startPostgres(binary: string, data: string) {
   const directory = await realpath(data);
   const port = await unusedPort();
-  const child = spawn(join(binary, "postgres"), ["-D", directory, "-h", "127.0.0.1", "-p", String(port),
-    "-c", "unix_socket_directories="], { stdio: ["ignore", "ignore", "pipe"] });
+  const executable = join(binary, "postgres");
+  const args = ["-D", directory, "-h", "127.0.0.1", "-p", String(port), "-c", "unix_socket_directories="];
+  const cgroup = await roleCgroup("D4_POSTGRES_CGROUP");
+  const child = spawn(cgroup ? "/bin/sh" : executable, cgroup ?
+    ["-c", 'printf "%s" "$$" > "$1/cgroup.procs" || exit 1; shift; exec "$@"', "d4-postgres", cgroup, executable, ...args]
+    : args, { stdio: ["ignore", "ignore", "pipe"] });
   let stderr = "";
   let spawnError: Error | undefined;
   child.once("error", (error) => { spawnError = error; });
@@ -73,7 +78,9 @@ async function startPostgres(binary: string, data: string) {
       if (ready) {
         assert.equal(ready.rows[0]?.directory, directory, "The connection is not the owned PostgreSQL fixture");
         assert.equal(Math.floor(Number(ready.rows[0]?.version) / 10_000), 17);
-        return { url, stop };
+        assert.ok(child.pid);
+        const limits = await observeRole("D4_POSTGRES_CGROUP", child.pid);
+        return { url, pid: child.pid, limits, stop };
       }
       await delay(40);
     }

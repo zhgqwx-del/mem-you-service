@@ -2,19 +2,23 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import test from "node:test";
 import { rebuildRetrievalIndex } from "../../src/retrieval-index.ts";
+import { assertFixtureMemoryRoles } from "../d4/ordered-worker-fixture.ts";
+import { observeRole } from "../d4/process-limits.ts";
 import { digest, environment } from "./fixture.ts";
 
 const tenant = "fixture-tenant";
 type Account = { ownerId: string; entityId: string; stream: string; token: string; cleanupToken: string;
   importer: string; eraser: string; controller: string; grantId: string };
 
-test("Provision the DIANDI-019 Memory peer", { timeout: 345_000 }, async t => {
+const mixed = process.env.DIANDI021_MIXED === "1";
+
+test("Provision the DIANDI-019 Memory peer", { timeout: mixed ? 510_000 : 345_000 }, async t => {
   assert.ok(process.send);
   const { agentId, accounts } = JSON.parse(process.env.DIANDI_019_MEMORY_ACCOUNTS ?? "") as {
     agentId: string; accounts: Account[];
   };
   assert.match(agentId, /^agt_[a-zA-Z0-9-]+$/);
-  assert.ok(accounts.length > 0 && accounts.length <= 304);
+  assert.ok(accounts.length > 0 && accounts.length <= (mixed ? 324 : 304));
   const fixture = await environment(t, { lifecycle: true });
   const connection = await fixture.database.connect();
   try {
@@ -52,7 +56,14 @@ test("Provision the DIANDI-019 Memory peer", { timeout: 345_000 }, async t => {
   const generation = await rebuildRetrievalIndex(fixture.database, fixture.ledger);
   const memory = await fixture.start({ enableRetrievalIndex: true });
   const stopping = once(process, "message");
-  process.send({ url: memory.origin, generationId: generation.generationId });
+  const roles = memory.apiPid !== undefined && memory.workerPid !== undefined
+    ? await assertFixtureMemoryRoles(memory.apiPid, memory.workerPid) : undefined;
+  const postgres = process.env.D4_POSTGRES_CGROUP ? await fixture.database.connect() : undefined;
+  try {
+    const postgresPid = (await postgres?.query<{ pid: number }>("SELECT pg_backend_pid() AS pid"))?.rows[0]?.pid;
+    const postgresLimits = postgresPid === undefined ? undefined : await observeRole("D4_POSTGRES_CGROUP", postgresPid);
+    process.send({ url: memory.origin, generationId: generation.generationId, ...roles, postgresPid, postgresLimits });
+  } finally { postgres?.release(); }
   assert.equal((await stopping)[0], "stop");
   process.disconnect?.();
 });

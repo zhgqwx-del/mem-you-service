@@ -3,6 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { authorize, authorizeStored, lockOwner, scopeValues, type Credential, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
 import { publishSourceRevision } from "./lifecycle-consumers.ts";
+import { assertOrderedWorkerAdmission, type CoordinatorIdentity } from "./ordered-import-fence.ts";
 import { ApiError, fingerprint, missing, type SourceDocument } from "./protocol.ts";
 import {
   appliedReceipt, bindRetry, checkExternalLinks, head, insertOperation, lookupRetry, operation,
@@ -198,8 +199,9 @@ async function applySource(client: PoolClient, stream: Stream, entry: Inbox): Pr
   return result;
 }
 
-export async function applyNext(database: Pool, fault?: Fault): Promise<boolean> {
+export async function applyNext(database: Pool, fault?: Fault, coordinator?: CoordinatorIdentity): Promise<boolean> {
   const applied = await transaction(database, async (client) => {
+    if (coordinator) await assertOrderedWorkerAdmission(client, coordinator);
     const next = (await client.query<Stream>(`SELECT s.* FROM external_streams s WHERE health <> 'quarantined'
       AND EXISTS (SELECT 1 FROM inbox i WHERE i.tenant_id=s.tenant_id AND i.owner_id=s.owner_id
         AND i.stream_id=s.stream_id AND i.stream_seq=s.applied_through_seq+1)

@@ -105,7 +105,7 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
   const requestId = randomUUID();
   // Read bounded bodies before admission and hold admission only while handling an observation or mutation.
   const admit = <T>(handler: () => Promise<T>) => lifecycle ? lifecycle.run(handler) : handler();
-  const ok = (handler: () => Promise<object>) => admit(async () => json(response, 200, requestId, await handler()));
+  const ok = async (handler: () => Promise<object>) => json(response, 200, requestId, await admit(handler));
   const dispatch = async () => {
     const url = new URL(request.url ?? "/", "http://localhost");
     const path = url.pathname;
@@ -131,15 +131,16 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       const key = requestKey();
       const input = parseSource(await jsonBody(request, 65_536), enableNativeChat);
       const scope = input.origin_ref ? nativeScope(request) : undefined;
-      return admit(async () => {
+      const result = await admit(async () => {
         if (recoveryReplay && nativeRecovery) {
-          json(response, 200, requestId, await nativeRecovery.replay(auth, nativeScope(request), input, key, fault));
-          return;
+          const body = await nativeRecovery.replay(auth, nativeScope(request), input, key, fault);
+          return { status: 200, body };
         }
-        const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope, enableNativeChatDerivation, nativeRecovery)
+        const body = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope, enableNativeChatDerivation, nativeRecovery)
           : await receiveExternal(database, auth, key, input, fault);
-        json(response, result.status === "accepted" ? 202 : 200, requestId, result);
+        return { status: body.status === "accepted" ? 202 : 200, body };
       });
+      return json(response, result.status, requestId, result.body);
     }
     if (request.method === "POST" && enableNativeChat && journal) {
       if (path === "/v1/native-chat:evidence") {
@@ -168,7 +169,7 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     if (request.method === "POST" && path === "/v1/evidence:batchGet") {
       emptyQuery(url);
       const payload = parseEvidence(await jsonBody(request, 262_144));
-      json(response, 200, requestId, await readEvidence(database, auth, payload, lifecycle));
+      json(response, 200, requestId, await readEvidence(database, auth, payload, lifecycle, retrievalIndex));
       return;
     }
     if (request.method === "POST" && path === "/v1/context:prepare") {
