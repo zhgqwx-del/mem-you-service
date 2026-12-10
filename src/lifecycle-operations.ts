@@ -5,6 +5,7 @@ import { authorize, checkScope, lockOwner, scopeValues, type Credential, type Sc
 import { transaction } from "./db.ts";
 import { authorizeService, agreeScope, type Change, type Consumer } from "./lifecycle-consumers.ts";
 import type { ControlIntent, ControlJournal } from "./lifecycle-journal.ts";
+import { applyNativeChatControl } from "./native-chat-lifecycle.ts";
 import { ApiError, decode, fingerprint, id, missing } from "./protocol.ts";
 
 const forgetSchema = z.object({
@@ -23,9 +24,11 @@ type Source = {
   source_id: string; group_id: string; entity_id: string; stream_id: string; system_id: string; record_id: string;
   domains: string[]; head_version: string;
 };
+type RecordControlIntent = Exclude<ControlIntent, { action: "native_chat_control" }>;
+type RecordControlAction = RecordControlIntent["action"];
 type ControlRow = {
   operation_id: string; entity_id: string | null; stream_id: string | null;
-  operation_kind: string; action: ControlIntent["action"]; result: Record<string, unknown>; request_hash: string;
+  operation_kind: string; action: RecordControlAction; result: Record<string, unknown>; request_hash: string;
 };
 export type LifecycleFault = (point: "afterLifecycleIntent") => void;
 
@@ -39,7 +42,7 @@ async function existing(client: PoolClient, intent: Pick<ControlIntent, "tenant_
   return found;
 }
 
-async function progress(client: PoolClient, action: ControlIntent["action"], result: Record<string, unknown>) {
+async function progress(client: PoolClient, action: RecordControlAction, result: Record<string, unknown>) {
   const { rows } = await client.query<{ required: number; acknowledged: number }>(`SELECT COUNT(*)::int AS required,
     COUNT(*) FILTER (WHERE c.last_acked>=d.change_seq)::int AS acknowledged FROM lifecycle_changes d
     JOIN lifecycle_consumers c ON (c.tenant_id,c.owner_id,c.consumer_id)=(d.tenant_id,d.owner_id,d.consumer_id)
@@ -56,7 +59,8 @@ async function progress(client: PoolClient, action: ControlIntent["action"], res
 
 export async function observeLifecycleOperation(database: Pool, auth: Credential, operationId: string) {
   return transaction(database, async client => {
-    const row = (await client.query<ControlRow>("SELECT * FROM lifecycle_operations WHERE operation_id=$1", [operationId])).rows[0];
+    const row = (await client.query<ControlRow>(
+      "SELECT * FROM lifecycle_operations WHERE operation_id=$1 AND action<>'native_chat_control'", [operationId])).rows[0];
     if (!row) return;
     const grant = await authorize(client, auth, "operation.read");
     const scoped = (await client.query("SELECT 1 FROM lifecycle_operations WHERE operation_id=$1 AND (tenant_id,owner_id)=($2,$3)",
@@ -76,7 +80,7 @@ async function source(client: PoolClient, scope: Scope, identifier: string) {
          AND s.domains=ARRAY['hydration']::text[]`, [...scopeValues(scope), identifier])).rows[0];
 }
 
-async function emitChange(client: PoolClient, consumer: Consumer, intent: ControlIntent, generation: number,
+async function emitChange(client: PoolClient, consumer: Consumer, intent: RecordControlIntent, generation: number,
   sourceVersion: number, policyEpoch: number) {
   const scope = [...scopeValues(consumer), consumer.consumer_id];
   const { rows } = await client.query<{ bundle_id: string }>(`UPDATE context_bundles SET lifecycle_invalidated=true
@@ -121,7 +125,9 @@ async function purgeSource(client: PoolClient, intent: Extract<ControlIntent, { 
 }
 
 export async function applyLifecycleIntent(client: PoolClient, intent: ControlIntent) {
-  const previous = (await client.query<ControlRow>("SELECT * FROM lifecycle_operations WHERE operation_id=$1", [intent.operationId])).rows[0];
+  if (intent.action === "native_chat_control") return applyNativeChatControl(client, intent);
+  const previous = (await client.query<ControlRow>(
+    "SELECT * FROM lifecycle_operations WHERE operation_id=$1 AND action<>'native_chat_control'", [intent.operationId])).rows[0];
   if (previous) return progress(client, previous.action, previous.result);
   await lockOwner(client, intent);
   const scoped = intent.action === "source_erased";

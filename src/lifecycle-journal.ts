@@ -5,6 +5,8 @@ import { isAbsolute, join } from "node:path";
 import { z } from "zod";
 import { fingerprint, id } from "./protocol.ts";
 
+export const nativeChatControlKind = z.enum(["deleted", "access_revoked"]);
+
 const base = z.object({
   operationId: id,
   tenant_id: id,
@@ -20,6 +22,10 @@ const schema = z.discriminatedUnion("action", [
   }).strict(),
   base.extend({
     action: z.literal("grant_revoked"), grantId: id, epoch: z.number().int().safe().positive(),
+  }).strict(),
+  base.extend({
+    action: z.literal("native_chat_control"), sourceSystemId: id, conversationId: id,
+    controlKind: nativeChatControlKind, generation: z.union([z.literal(1), z.literal(2)]), position: id,
   }).strict(),
 ]);
 export type ControlIntent = z.infer<typeof schema>;

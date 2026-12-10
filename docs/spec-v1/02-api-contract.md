@@ -270,6 +270,18 @@ conversation门禁只约束原聊天user_input lineage及依赖。独立有效ex
 
 这条上游生命周期通路与Memory向Agent发changes的消费者清理是两个方向，分别持久checkpoint。B16的一致性保证起点仍是Memory控制applied或宿主已立fence，不宣称产品删除与Memory跨库原子完成。
 
+#### DIANDI-012 本机原生聊天接入
+
+隔离实验启用 `MEMORY_ENABLE_NATIVE_CHAT=1` 时同时配置独立的 `MEMORY_CONTROL_LEDGER_DIR`。以下 POST 入口均要求可信调用者、`X-Diandi-Expected-Tenant` 和 `X-Diandi-Expected-Owner`。
+
+| 入口 | 权限与行为 |
+|---|---|
+| `/v1/native-chat:control` | 有注册来源的独立 `native_chat.control` 凭据。请求为上表事件字段，`Idempotency-Key` 等于 `control_event_id`。本机撤权占代次 1、原会话删除占代次 2，可直接删除。相同事件复用原控制回执，变更同一事件或以新事件提交过期代次返回 409 |
+| `/v1/native-chat:check` | 有注册来源的 `source.write` 凭据提交 `source_system_id`、`conversation_id`。回 `status=active/suppressed`，宿主只在 active 时提交正文。写入事务在幂等重放之前复查同一门禁，命中返回 `410 SOURCE_TOMBSTONED` |
+| `/v1/native-chat:deleted` | 独立控制凭据提交 `source_system_id` 和可选 `after_conversation_id`。最多返回 100 个 `conversation_ids`，有后续页时返回 `next_after_conversation_id`。宿主恢复时用此列表重新应用权威会话删除 |
+
+本机已接收的原文副本按会话移除，保留来源身份和无正文的控制回执。撤权保存 `retracted`，删除保存 `deleted`。首版全功能原生召回和消费副本协议继续按上表验收。 [实验计划](../../changes/013-native-chat-control/test-plan.md)
+
 ## 4 追加记忆：`POST /v1/memories:remember`
 
 权限：`memory.write`。可信 adapter 可提交有来源的记忆候选。`model_tool` 默认只能写agent_note出处下的 `derived_insight / unresolved_item`，authority为agent_inferred；如宿主给出本轮server-attested user source，允许写schema限定的 `fact_evidence / explicit_preference / explicit_constraint` 候选，但不能生成external_committed。观测/断言等细类由注册schema表达。记忆中的事件/观测是检索投影，不参与产品正式总量。

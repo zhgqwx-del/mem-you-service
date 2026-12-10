@@ -11,6 +11,7 @@ import type { LifecycleAdmission } from "./lifecycle-admission.ts";
 import { acknowledgeChanges, readChanges, registerConsumer } from "./lifecycle-consumers.ts";
 import { eraseSource, observeLifecycleOperation, revokeGrant } from "./lifecycle-operations.ts";
 import { rememberHydration, reviseHydration } from "./memories.ts";
+import { checkNativeChat, controlNativeChat, listDeletedNativeChats } from "./native-chat-lifecycle.ts";
 import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parsePrepare, parseSource, parseValidate, tooLarge, unsupported } from "./protocol.ts";
 import { observeOperation, writeSync, type Fault } from "./sources.ts";
 
@@ -69,6 +70,12 @@ function contextScope(request: IncomingMessage): Scope | undefined {
   return { tenant_id: parsedTenant.data, owner_id: parsedOwner.data };
 }
 
+function nativeScope(request: IncomingMessage): Scope {
+  const scope = contextScope(request);
+  if (!scope) throw invalid("Provide the configured native chat tenant and owner identifiers.");
+  return scope;
+}
+
 function getPoll(url: URL) {
   for (const key of url.searchParams.keys()) {
     if (key !== "wait_ms" && key !== "after_revision") throw new ApiError(400, "UNKNOWN_FIELD", "Unknown query parameter.");
@@ -102,12 +109,30 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       emptyQuery(url);
       const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
       const input = parseSource(await jsonBody(request, 65_536), enableNativeChat);
-      const scope = input.origin_ref ? contextScope(request) : undefined;
-      if (input.origin_ref && !scope) throw invalid("Provide the configured native chat tenant and owner identifiers.");
+      const scope = input.origin_ref ? nativeScope(request) : undefined;
       const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope)
         : await receiveExternal(database, auth, key, input, fault);
       json(response, result.status === "accepted" ? 202 : 200, requestId, result);
       return;
+    }
+    if (request.method === "POST" && enableNativeChat && journal) {
+      if (path === "/v1/native-chat:control") {
+        emptyQuery(url);
+        json(response, 200, requestId, await controlNativeChat(database, journal, auth, requestKey(),
+          await jsonBody(request, 4_096), nativeScope(request), fault));
+        return;
+      }
+      if (path === "/v1/native-chat:check") {
+        emptyQuery(url);
+        json(response, 200, requestId, await checkNativeChat(database, auth, await jsonBody(request, 4_096), nativeScope(request)));
+        return;
+      }
+      if (path === "/v1/native-chat:deleted") {
+        emptyQuery(url);
+        json(response, 200, requestId, await listDeletedNativeChats(database, auth,
+          await jsonBody(request, 4_096), nativeScope(request)));
+        return;
+      }
     }
     if (request.method === "POST" && path === "/v1/evidence:batchGet") {
       emptyQuery(url);

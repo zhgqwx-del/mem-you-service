@@ -5,6 +5,7 @@ import {
   type Credential, type Descriptor, type Grant, type Scope,
 } from "./auth.ts";
 import { transaction } from "./db.ts";
+import { assertNativeChatOpen, requireNativeChatWriter } from "./native-chat-lifecycle.ts";
 import { ApiError, fingerprint, isRecordDomain, missing, NATIVE_CHAT_DOMAIN, unsupported,
   type InputSelector, type SourceDocument } from "./protocol.ts";
 
@@ -189,17 +190,6 @@ async function resolvePendingLinks(client: PoolClient, scope: Scope, input: Sour
   }
 }
 
-async function checkNativeChatRegistration(
-  client: PoolClient, grant: Grant, descriptor: Descriptor, origin: ChatOrigin, expectedScope: Scope | undefined,
-) {
-  if (!expectedScope || grant.tenant_id !== expectedScope.tenant_id || grant.owner_id !== expectedScope.owner_id
-    || grant.domains.length !== 1 || grant.domains[0] !== NATIVE_CHAT_DOMAIN) throw missing();
-  const registration = await client.query(`SELECT 1 FROM native_chat_registrations
-    WHERE tenant_id=$1 AND owner_id=$2 AND grant_id=$3 AND source_system_id=$4 AND entity_id=$5 FOR SHARE`,
-  [...scopeValues(grant), grant.grant_id, origin.source_system_id, descriptor.entity_id]);
-  if (!registration.rowCount) throw missing();
-}
-
 async function replayNativeChat(
   client: PoolClient, grant: Grant, input: SourceDocument, origin: ChatOrigin, key: string, requestHash: string,
 ): Promise<Receipt | undefined> {
@@ -238,9 +228,13 @@ export async function writeSync(
     const grant = await authorize(client, auth, "source.write", true);
     const descriptor = verifySourceGrant(grant, input);
     const origin = input.origin_ref;
-    if (origin) await checkNativeChatRegistration(client, grant, descriptor, origin, expectedScope);
+    if (origin) {
+      if (!expectedScope) throw missing();
+      await requireNativeChatWriter(client, grant, expectedScope, origin.source_system_id, descriptor.entity_id);
+    }
     await lockOwner(client, grant);
     if (origin) {
+      await assertNativeChatOpen(client, grant, origin);
       const tombstone = (await client.query<{ entity_id: string; native: boolean }>(
         `SELECT d.entity_id,b.source_id IS NOT NULL AS native FROM lifecycle_erased_sources d
          LEFT JOIN native_chat_origins b USING (tenant_id,owner_id,source_id)

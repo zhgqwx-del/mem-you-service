@@ -5,7 +5,7 @@ import { authorize, lockOwner, scopeValues, type Credential, type Grant, type Sc
 import { transaction } from "./db.ts";
 import { ApiError, decode, fingerprint, id, invalid, missing, type RecordDomain } from "./protocol.ts";
 
-type Action = "access.manage" | "changes.read" | "consumer.ack";
+type Action = "access.manage" | "changes.read" | "consumer.ack" | "native_chat.control";
 type Client = Scope & { token_hash: string; agent_id: string; actions: string[] };
 export type Consumer = Scope & {
   consumer_id: string; grant_id: string; agent_id: string; session_id: string;

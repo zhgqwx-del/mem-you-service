@@ -15,6 +15,9 @@ export async function startMemoryServer(options: {
   if (options.enableNativeChat && process.env.NODE_ENV === "production") {
     throw new Error("The native chat source experiment is only available in local development.");
   }
+  if (options.enableNativeChat && !options.controlLedgerDirectory) {
+    throw new Error("Native chat requires an independent lifecycle control journal.");
+  }
   await verifySchema(options.database);
   const lifecycle = await openLifecycle(options.database, options.controlLedgerDirectory, options.recovery);
   const server = createServer((request, response) => {

@@ -73,7 +73,7 @@ function quote(name: string) {
 }
 
 type FixtureAccounts = { a: string; b: string };
-type NativeChatFixture = { sourceSystemId: string; agentId: string; token: string; reader: string };
+type NativeChatFixture = { sourceSystemId: string; agentId: string; token: string; reader: string; controlToken: string };
 
 export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: FixtureAccounts,
   lifecycle?: { agentId: string; cleanup: FixtureAccounts; domains?: string[] }, nativeChat?: NativeChatFixture) {
@@ -84,7 +84,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
   const createdRoles: string[] = [];
   const pools: Pool[] = [];
   const servers: ReturnType<typeof start>[] = [];
-  const ledgerDir = lifecycle ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
+  const ledgerDir = lifecycle || nativeChat ? await realpath(await mkdtemp(join(tmpdir(), "diandi-lifecycle-"))) : undefined;
   t.after(async () => {
     try {
       for (const server of servers.reverse()) await server.stop();
@@ -204,6 +204,9 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     }
     await memoryOwner.query(`INSERT INTO native_chat_registrations (tenant_id,owner_id,grant_id,source_system_id,entity_id)
       VALUES ($1,$2,'fixture-native-writer',$3,$4)`, [alice.tenant_id, alice.owner_id, nativeChat.sourceSystemId, alice.self_subject_id]);
+    await memoryOwner.query(`INSERT INTO lifecycle_service_clients (token_hash,tenant_id,owner_id,agent_id,actions)
+      VALUES ($1,$2,$3,$4,ARRAY['native_chat.control'])`,
+      [createHash("sha256").update(nativeChat.controlToken).digest("hex"), alice.tenant_id, alice.owner_id, nativeChat.agentId]);
   }
 
   const productApi = database(api.url, "record_data");

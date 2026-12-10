@@ -187,7 +187,7 @@ export async function environment(t: TestContext, options: { lifecycle?: boolean
     const { applied_through_seq, health } = (await database.query("SELECT applied_through_seq,health FROM external_streams")).rows[0];
     return { seq: Number(applied_through_seq), health };
   }
-  return { start, product, database, count, water };
+  return { start, product, database, count, water, ledger };
 }
 
 export async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean) {

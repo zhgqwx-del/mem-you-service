@@ -4,6 +4,8 @@
 
 ## 1 当前到底交付了什么
 
+2026-12-09，Mono `DIANDI-012` 本机候选在 007 增加原生会话级删除、撤权门禁和 Memory 镜像正文清理。启用原生接入时必须使用独立控制日志。恢复以当前控制日志的独立检查点启动，重放完成后才开始监听。宿主可在补投之前检查会话门禁，并在旧库恢复时分页补做已知会话删除。原生正文仍不进入召回或派生。 [实施范围](../changes/013-native-chat-control/design.md) · [验证记录](../changes/013-native-chat-control/verification.md)
+
 2026-12-09，Mono `DIANDI-011` 从 `DIANDI-010` 的本地 Memory 提交继续。本机实验在现有来源接口中注册可信聊天来源，按实际会话和消息绑定唯一计划，重送时复用原 operation。迁移 006 新增注册和身份绑定，实验默认关闭，证据接口不暴露原生正文。原生会话级删除、宿主副本清理和从旧备份恢复持续控制仍待实现。 [实验设计](../changes/012-native-chat-source-binding/design.md) · [验证记录](../changes/012-native-chat-source-binding/verification.md)
 
 2026-11-25，Mono `DIANDI-001` 工作树在 `mono/DIANDI-001 / 496dac7183f15ab4858b1a94db091dafd27868d1` 完成首个 D1 子集。已提供独立 HTTP 服务及显式迁移，隔离 PostgreSQL 17.12 上的 7 条场景全部通过。范围包括可信来源写入、同键回执、有序导入、取证屏障及重启恢复。完整 D1 和真实产品接入分别跟踪。 [D1 实施方案](../changes/001-first-slice/tasks.md) · [验收记录](../changes/001-first-slice/verification.md)
