@@ -31,6 +31,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await env.startWorker();
   const owner = env.tokens.a;
   const other = env.tokens.b;
+  const answerEvaluation = process.env.DIANDI_TEST_D8_ANSWERS === "1";
   const h5Options = { baseUrl, serviceApiKey, id, version, productUrl: env.productUrl };
   const h5 = process.env.DIANDI_TEST_D7_H5 === "1" ? {
     a: await startRecordH5(t, { ...h5Options, ownerId: alice.owner_id, productToken: owner }),
@@ -153,13 +154,13 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
     return status.body.consumer_cleanup;
   }
 
-  async function acknowledged(operation: string, token: string) {
+  async function acknowledged(operation: string, token: string, count = 1) {
     const progress = await eventually(async () => {
       const entry = await cleanupProgress(operation, token);
       return entry?.status === "completed" ? entry : undefined;
     }, 20_000);
-    assert.equal(progress.required_consumers, 1);
-    assert.equal(progress.acknowledged_consumers, 1);
+    assert.equal(progress.required_consumers, count);
+    assert.equal(progress.acknowledged_consumers, count);
   }
 
   async function memoryAmount(sourceId: string, operationId: string, amount: string) {
@@ -196,15 +197,20 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
     assert.ok(!(await forbiddenRead.text()).includes(aRecord.receipt.record_id));
     await checkpoint("h5-saved-only");
   }
-  const historyQuery = "找一下之前 0.631 升的饮水记录";
+  const historyQuery = answerEvaluation ? "之前那次 0.631 升是什么时候？" : "找一下之前 0.631 升的饮水记录";
   const aAmount = h5 ? "631" : "432";
   const sameDayLater = h5 ? "2026-11-24T17:30:00-08:00" : undefined;
-  const aOld = await feedback("d3-before-erase", owner, alice.owner_id, aAmount, "diandi004-a-before-erase", historyQuery, sameDayLater);
-  assert.deepEqual(await result("d3-before-erase", owner, aAmount, true, historyQuery, sameDayLater), aOld.completed);
+  const timeQueryOccurredAt = answerEvaluation ? "2026-11-25T17:30:00-08:00" : sameDayLater;
+  const aOld = await feedback("d3-before-erase", owner, alice.owner_id, aAmount, "diandi004-a-before-erase", historyQuery, timeQueryOccurredAt);
+  assert.deepEqual(await result("d3-before-erase", owner, aAmount, true, historyQuery, timeQueryOccurredAt), aOld.completed);
+  const amountQuery = "2026年11月24日那次喝了多少？";
+  const aAmountAnswer = answerEvaluation ? await feedback("d8-before-erase-amount", owner, alice.owner_id, "670",
+    "diandi008-a-before-erase-amount", amountQuery, sameDayLater) : undefined;
+  const erasedConsumers = aAmountAnswer ? 2 : 1;
   const browser = await h5?.a.browser();
   for (const query of ["找一下之前 0.832 升的饮水记录", undefined]) {
     const key = operationKey("d3-before-erase");
-    const body = drinkBody(aAmount, true, query, sameDayLater);
+    const body = drinkBody(aAmount, true, query, timeQueryOccurredAt);
     const conflict = browser ? await browser.call("POST", key, body) : await env.record("/v1/drink-feedback/" + key, owner, body);
     assert.equal(conflict.status, 409);
     if (conflict instanceof Response) assert.deepEqual(await conflict.json(), { error: "record_request_rejected" });
@@ -235,7 +241,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   const eraseOperation = erase.body.operation_id;
   const pending = await cleanupProgress(eraseOperation, controls.a.erase);
   assert.equal(pending.status, "pending");
-  assert.equal(pending.required_consumers, 1);
+  assert.equal(pending.required_consumers, erasedConsumers);
   assert.equal(pending.acknowledged_consumers, 0);
   assert.deepEqual(await memoryAmount(sourceA, aEvent.memory_operation_id, "631"), { revisions: 0, inbox: 0 });
   const { rows: consumers } = await env.memoryAudit.query("SELECT initial_cursor FROM lifecycle_consumers WHERE consumer_id=$1", [aOld.reply.sessionId]);
@@ -251,6 +257,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await env.restartProduct();
   await unchanged(aRecord, owner);
   await noOldFeedback(aOld.completed, "d3-before-erase", owner, aOld.reply);
+  if (aAmountAnswer) await noOldFeedback(aAmountAnswer.completed, "d8-before-erase-amount", owner, aAmountAnswer.reply);
   const replayedErase = await env.memory("/v1/forget", controls.a.erase, eraseBody, "d3-erase");
   assert.equal(replayedErase.status, 200);
   assert.equal(replayedErase.body.operation_id, eraseOperation);
@@ -273,7 +280,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await checkpoint("stop-host");
   await checkpoint("restart-host");
   await checkpoint("resume-ack");
-  await acknowledged(eraseOperation, controls.a.erase);
+  await acknowledged(eraseOperation, controls.a.erase, erasedConsumers);
   await checkpoint("verify-cleaned", aOld.reply);
   if (restoreHost) {
     await checkpoint("restore-old-host", aOld.reply);
@@ -286,6 +293,11 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
     await unchanged(aRecord, owner);
   }
   assert.equal((await noOldFeedback(aOld.completed, "d3-before-erase", owner, aOld.reply)).feedback.status, "failed");
+  if (aAmountAnswer) {
+    await checkpoint("verify-cleaned", aAmountAnswer.reply);
+    const readback = await noOldFeedback(aAmountAnswer.completed, "d8-before-erase-amount", owner, aAmountAnswer.reply);
+    assert.equal(readback.feedback.status, "failed");
+  }
   const aAfter = await feedback("d3-after-erase", owner, alice.owner_id, "459", "diandi004-a-after-erase");
   const stillOriginal = await applied(aRecord);
   assert.deepEqual(stillOriginal.document, aEvent.document);
@@ -333,6 +345,8 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
       currentUnitSourceId: aOld.current.sourceId, currentDateSourceId: bOld.current.sourceId,
       currentInputExclusionVerified: true, oldFeedbackHiddenAfterErase: true, oldFeedbackHiddenAfterRevoke: true,
     } } : {}),
+    ...(aAmountAnswer?.current ? { DIANDI008: { amountQuerySourceId: aAmountAnswer.current.sourceId,
+      historySourceId: sourceA, timeQueryHistoryFeedbackHidden: true, amountQueryHistoryFeedbackHidden: true } } : {}),
     AC01: { eraseOperation, sourceId: sourceA, snapshotPurged: true, originalImportReplayed: true, originalReceiptPreserved: true },
     AC02: { revokeOperation, sourceId: bEvent.document.source_id, priorGrantRejected: true, distinctOwnerStillReadable: true },
     AC03: { eraseSession: aOld.reply.sessionId, revokeSession: bOld.reply.sessionId, durableScrubsChecked: true },

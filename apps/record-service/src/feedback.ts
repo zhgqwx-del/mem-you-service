@@ -5,6 +5,7 @@ import { parseHydrationCalendarDate } from "../../../src/hydration-time-query.ts
 import { createVerifier, currentScope, type Scope } from "./auth.ts";
 import { feedbackAgent, historyQuerySchema, outcomeSchema, serviceOrigin,
   type AgentConfig, type HistoryQuery, type Transport } from "./feedback-agent.ts";
+import { historyAnswerContext } from "./history-answer.ts";
 import { fingerprint, invalid, keySchema, notFound, parseKey, parseOperation, RecordError, type RecordInput } from "./protocol.ts";
 
 const operationPath = "/v1/record-operations";
@@ -143,9 +144,12 @@ export function createRecordFeedback(options: {
       const query: HistoryQuery | undefined = text === undefined ? undefined : {
         text, timeBasis: parseHydrationCalendarDate(text) ? "occurred" : "recorded_at",
       };
-      const turnId = await agent.submit(scope, sessionId, feedbackKey, {
-        intent: "requested", record: facts, receipt: { status: receipt.status, record_version },
-      }, source, query);
+      const historicalAnswer = historyAnswerContext(text);
+      const saved = { status: receipt.status, record_version };
+      const modelInput = historicalAnswer
+        ? { intent: "requested", receipt: saved, ...historicalAnswer }
+        : { intent: "requested", record: facts, receipt: saved };
+      const turnId = await agent.submit(scope, sessionId, feedbackKey, modelInput, source, query);
       if (turnId) row = (await advance(values, "posting_turn", "turn_known", { turnId })) ?? row;
     }
 
