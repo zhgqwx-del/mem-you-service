@@ -3,7 +3,7 @@ import type { Pool, PoolClient } from "pg";
 import { z } from "zod";
 import { authorize, lockOwner, scopeValues, type Credential, type Grant, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, decode, fingerprint, id, invalid, missing, type RecordDomain } from "./protocol.ts";
+import { ApiError, decode, fingerprint, id, invalid, missing, type RecordDomain, type SourceDocument } from "./protocol.ts";
 
 type Action = "access.manage" | "changes.read" | "consumer.ack" | "native_chat.control";
 type Client = Scope & { token_hash: string; agent_id: string; actions: string[] };
@@ -14,7 +14,7 @@ export type Consumer = Scope & {
   last_acked: string; delivered_through: string; last_seq: string; revoked: boolean;
 };
 export type Change = {
-  event_type: "source_erased" | "grant_revoked";
+  event_type: "source_revised" | "source_erased" | "grant_revoked";
   affected_sources: { source_id: string; source_version: number }[];
   affected_source_group_ids: string[];
   bundle_ids: string[];
@@ -24,6 +24,47 @@ export type Change = {
 };
 type PersistedChange = { change_seq: string; cursor_token: string; event: Change };
 type AckResult = ReturnType<typeof describe> & { revoked_bundle_ids: string[] };
+
+export async function publishSourceRevision(
+  client: PoolClient, stream: Scope & { stream_id: string },
+  source: Pick<SourceDocument, "source_id" | "source_group_id" | "about_entity_id" | "domains">,
+  version: number, generation: number, operationId: string,
+): Promise<void> {
+  // Caller holds the owner lock and publishes the new head and this change in one transaction.
+  // This local profile can attribute cleanup to registered, prepared bundle dependencies.
+  await client.query(`WITH affected_bundles AS MATERIALIZED (
+    SELECT bundle_id,consumer_id FROM context_bundles
+    WHERE (tenant_id,owner_id)=($1,$2) AND consumer_id IS NOT NULL AND NOT lifecycle_invalidated
+      AND snapshot->'dependencies' @> jsonb_build_array(
+        jsonb_build_object('kind','source','id',$6::text,'version',$8::bigint-1))
+  ), targets AS MATERIALIZED (
+    SELECT c.tenant_id,c.owner_id,c.consumer_id,g.policy_epoch
+    FROM lifecycle_consumers c JOIN grants g USING (tenant_id,owner_id,grant_id)
+    WHERE (c.tenant_id,c.owner_id)=($1,$2) AND $3=ANY(c.streams) AND $4=ANY(c.entities)
+      AND c.domain=ANY($5::text[]) AND NOT c.revoked AND NOT g.revoked
+      AND EXISTS (SELECT 1 FROM affected_bundles b WHERE b.consumer_id=c.consumer_id)
+    ORDER BY c.consumer_id FOR UPDATE OF c
+  ), invalidated AS (
+    UPDATE context_bundles b SET lifecycle_invalidated=true FROM targets t JOIN affected_bundles a USING (consumer_id)
+    WHERE b.bundle_id=a.bundle_id
+    RETURNING b.tenant_id,b.owner_id,b.consumer_id,b.bundle_id
+  ), advanced AS (
+    UPDATE lifecycle_consumers c SET last_seq=c.last_seq+1 FROM targets t
+    WHERE (c.tenant_id,c.owner_id,c.consumer_id)=(t.tenant_id,t.owner_id,t.consumer_id)
+    RETURNING c.tenant_id,c.owner_id,c.consumer_id,c.last_seq,t.policy_epoch
+  )
+  INSERT INTO lifecycle_changes (tenant_id,owner_id,consumer_id,change_seq,cursor_token,source_operation_id,event)
+  SELECT c.tenant_id,c.owner_id,c.consumer_id,c.last_seq,gen_random_uuid()::text,$10,
+    jsonb_build_object('event_type','source_revised',
+      'affected_sources',jsonb_build_array(jsonb_build_object('source_id',$6::text,'source_version',$8::bigint)),
+      'affected_source_group_ids',jsonb_build_array($7::text),
+      'bundle_ids',coalesce((SELECT jsonb_agg(i.bundle_id ORDER BY i.bundle_id) FROM invalidated i
+        WHERE (i.tenant_id,i.owner_id,i.consumer_id)=(c.tenant_id,c.owner_id,c.consumer_id)), '[]'::jsonb),
+      'requires_context_reset',true,'visibility_generation',$9::bigint,'policy_epoch',c.policy_epoch)
+  FROM advanced c`, [...scopeValues(stream), stream.stream_id, source.about_entity_id, source.domains,
+    source.source_id, source.source_group_id, version, generation, operationId]);
+}
+
 const names = ["before_turn", "before_model_step", "before_response", "clear_context",
   "invalidate_cache", "change_ack", "persist_tool_receipts"] as const;
 const lease = z.number().int().min(30).max(300);

@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 import type { Pool, PoolClient } from "pg";
 import { authorize, authorizeStored, lockOwner, scopeValues, type Credential, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
+import { publishSourceRevision } from "./lifecycle-consumers.ts";
 import { ApiError, fingerprint, missing, type SourceDocument } from "./protocol.ts";
 import {
   appliedReceipt, bindRetry, checkExternalLinks, head, insertOperation, lookupRetry, operation,
@@ -193,6 +194,7 @@ async function applySource(client: PoolClient, stream: Stream, entry: Inbox): Pr
   [...scopeValues(stream), external.system_id, external.record_id,
     stream.stream_id, external.external_version, snapshotHash(input), input.source_id, version]);
   await saveExternalLinks(client, stream, input, version);
+  if (current) await publishSourceRevision(client, stream, input, version, Number(result.visibility_generation), entry.operation_id);
   return result;
 }
 

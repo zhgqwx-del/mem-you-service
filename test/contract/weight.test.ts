@@ -106,6 +106,22 @@ test("DIANDI-010 targets a corrected weight source without crossing domain or li
 
   const correction = await importRecord(weight("weight-target", 14, "2", "64.5"));
   assert.equal(correction.source_version, 2);
+  const pendingCleanup = await validate("before-correction", original.body.bundle_id);
+  assert.equal(pendingCleanup.status, 409);
+  assert.equal(pendingCleanup.body.error.code, "CONSUMER_REVALIDATION_REQUIRED");
+  const revision = await service.request("/v1/changes?consumer_id=before-correction", { headers: scope, token: cleanup });
+  assert.equal(revision.status, 200, JSON.stringify(revision.body));
+  assert.equal(revision.body.changes.length, 1);
+  assert.equal(revision.body.changes[0].event_type, "source_revised");
+  assert.deepEqual(revision.body.changes[0].affected_sources, [{ source_id: "weight-target", source_version: 2 }]);
+  assert.deepEqual(revision.body.changes[0].bundle_ids, [original.body.bundle_id]);
+  const acknowledged = await service.request("/v1/consumers/before-correction:ack", {
+    headers: scope, token: cleanup, key: "weight-revision-ack", body: {
+      through_seq: revision.body.delivered_through_seq, cleared_bundle_ids: [original.body.bundle_id],
+      context_reset_receipt: { host_session_revision: 1, reset_at: new Date().toISOString(), method: "session_terminated" },
+    },
+  });
+  assert.equal(acknowledged.status, 200, JSON.stringify(acknowledged.body));
   assert.equal((await validate("before-correction", original.body.bundle_id)).body.results[0].status, "invalidated");
   const replay = await prepare("before-correction", 1);
   assert.equal(replay.body.error.code, "BUNDLE_INVALIDATED");
