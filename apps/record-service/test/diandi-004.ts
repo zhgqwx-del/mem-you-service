@@ -119,6 +119,8 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   const sourceA = aEvent.document.source_id;
   assert.deepEqual(await memoryAmount(sourceA, aEvent.memory_operation_id, "631"), { revisions: 1, inbox: 1 });
   const aOld = await feedback("d3-before-erase", owner, alice.owner_id, "432", "diandi004-a-before-erase");
+  const restoreHost = process.env.DIANDI_TEST_D4_HOST === "1";
+  if (restoreHost) await checkpoint("backup-old-host", aOld.reply);
   await checkpoint("stop-host");
 
   const eraseBody = { mode: "erase", targets: { source_ids: [sourceA] }, reason_code: "user_requested" };
@@ -176,6 +178,16 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await checkpoint("resume-ack");
   await acknowledged(eraseOperation, controls.a.erase);
   await checkpoint("verify-cleaned", aOld.reply);
+  if (restoreHost) {
+    await checkpoint("restore-old-host", aOld.reply);
+    // Reads must already be protected while background re-scrubbing is still paused.
+    const beforeScrub = await noOldFeedback(aOld.completed, "d3-before-erase", owner, aOld.reply);
+    assert.equal(beforeScrub.feedback.status, "failed");
+    await checkpoint("resume-changes");
+    await checkpoint("verify-cleaned", aOld.reply);
+    await acknowledged(eraseOperation, controls.a.erase);
+    await unchanged(aRecord, owner);
+  }
   assert.equal((await noOldFeedback(aOld.completed, "d3-before-erase", owner, aOld.reply)).feedback.status, "failed");
   const aAfter = await feedback("d3-after-erase", owner, alice.owner_id, "459", "diandi004-a-after-erase");
   const stillOriginal = await applied(aRecord);

@@ -160,6 +160,7 @@ export function readChanges(database: Pool, auth: Credential, consumerId: string
     return {
       changes: page.map(row => ({ change_seq: Number(row.change_seq), ...row.event })),
       next_cursor: last?.cursor_token ?? cursorAtBase ?? c.initial_cursor,
+      last_acked_change_seq: Number(c.last_acked),
       delivered_through_seq: delivered, has_more: delivered < Number(c.last_seq),
       lease_expires_at: c.lease_expires_at.toISOString(),
     };

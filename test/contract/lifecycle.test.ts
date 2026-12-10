@@ -72,6 +72,10 @@ test("AC-MEM-011 registers, erases, replays control intents and acknowledges thr
     body: { through_seq: pending.body.delivered_through_seq, cleared_bundle_ids: [prepared.body.bundle_id],
       context_reset_receipt: { host_session_revision: 1, reset_at: new Date().toISOString(), method: "session_terminated" } } });
   assert.equal(ack.status, 200, JSON.stringify(ack.body));
+  const confirmedFeed = await memory.request(feed, { token: cleanup, headers: scope });
+  assert.equal(confirmedFeed.status, 200);
+  assert.equal(confirmedFeed.body.last_acked_change_seq, pending.body.delivered_through_seq);
+  assert.deepEqual(confirmedFeed.body.changes, []);
   const status = await memory.get(erased.body.operation_id, erase);
   assert.equal(status.body.consumer_cleanup.status, "completed");
   const raw = await fixture.database.query(`SELECT document FROM source_revisions WHERE source_id=$1 UNION ALL

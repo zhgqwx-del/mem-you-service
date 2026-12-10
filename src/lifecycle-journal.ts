@@ -3,7 +3,7 @@ import { link, lstat, open, readdir, realpath, unlink } from "node:fs/promises";
 import { constants } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { z } from "zod";
-import { id } from "./protocol.ts";
+import { fingerprint, id } from "./protocol.ts";
 
 const base = z.object({
   operationId: id,
@@ -23,6 +23,10 @@ const schema = z.discriminatedUnion("action", [
   }).strict(),
 ]);
 export type ControlIntent = z.infer<typeof schema>;
+
+export function controlJournalCheckpoint(identity: string, entries: readonly ControlIntent[]): string {
+  return fingerprint({ identity, entries });
+}
 
 const entryName = /^[0-9]{15}\.json$/;
 const identityName = "identity.json";

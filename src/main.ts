@@ -5,14 +5,15 @@ import type { Pool } from "pg";
 import { connectDatabase, verifySchema } from "./db.ts";
 import { handleMemoryRequest } from "./http.ts";
 import { applyNext } from "./import.ts";
-import { openLifecycle } from "./lifecycle-admission.ts";
+import { openLifecycle, type RecoveryAdmission } from "./lifecycle-admission.ts";
 import type { Fault } from "./sources.ts";
 
 export async function startMemoryServer(options: {
   database: Pool; port: number; workerIntervalMs?: number; fault?: Fault; controlLedgerDirectory?: string;
+  recovery?: RecoveryAdmission;
 }) {
   await verifySchema(options.database);
-  const lifecycle = await openLifecycle(options.database, options.controlLedgerDirectory);
+  const lifecycle = await openLifecycle(options.database, options.controlLedgerDirectory, options.recovery);
   const server = createServer((request, response) => {
     void handleMemoryRequest(options.database, request, response, options.fault, lifecycle).catch(() => response.destroy());
   });
@@ -49,7 +50,13 @@ if (import.meta.main) {
   try {
     const port = Number(process.env.MEMORY_PORT ?? 8083);
     if (!Number.isInteger(port) || port < 0 || port > 65_535) throw new Error("Invalid Memory listen port");
-    const memory = await startMemoryServer({ database, port, controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR });
+    const recoveryMode = process.env.MEMORY_RECOVERY_MODE;
+    const journalCheckpointSha256 = process.env.MEMORY_RECOVERY_JOURNAL_CHECKPOINT_SHA256;
+    if ((recoveryMode !== undefined && recoveryMode !== "1") || (journalCheckpointSha256 !== undefined && recoveryMode !== "1")) {
+      throw new Error("Set both the explicit recovery mode and its independent journal checkpoint");
+    }
+    const memory = await startMemoryServer({ database, port, controlLedgerDirectory: process.env.MEMORY_CONTROL_LEDGER_DIR,
+      recovery: recoveryMode === "1" ? { journalCheckpointSha256 } : undefined });
     process.stdout.write(`Memory D1 listening at ${memory.url}\n`);
     let stopped = false;
     function close() {
@@ -61,7 +68,7 @@ if (import.meta.main) {
     process.once("SIGINT", close);
   } catch {
     await database.end();
-    process.stderr.write("Memory startup failed. Verify PostgreSQL 17, the listen port, and the explicit schema migration.\n");
+    process.stderr.write("Memory startup failed. Verify PostgreSQL 17, the listen port, the schema, and any required control journal checkpoint.\n");
     process.exitCode = 1;
   }
 }

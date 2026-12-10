@@ -1,6 +1,6 @@
 import type { Pool } from "pg";
 import { transaction } from "./db.ts";
-import { ControlJournal } from "./lifecycle-journal.ts";
+import { ControlJournal, controlJournalCheckpoint } from "./lifecycle-journal.ts";
 import { applyLifecycleIntent } from "./lifecycle-operations.ts";
 import { ApiError } from "./protocol.ts";
 
@@ -10,9 +10,13 @@ export type LifecycleAdmission = {
   close(): Promise<void>;
 };
 
+export type RecoveryAdmission = { journalCheckpointSha256?: string };
+
 const unavailable = () => new ApiError(503, "LIFECYCLE_RECOVERY_UNAVAILABLE", "Memory lifecycle recovery could not be verified.", true);
 
-export async function openLifecycle(database: Pool, directory: string | undefined): Promise<LifecycleAdmission> {
+export async function openLifecycle(database: Pool, directory: string | undefined, recovery?: RecoveryAdmission): Promise<LifecycleAdmission> {
+  const expectedCheckpoint = recovery?.journalCheckpointSha256;
+  if (recovery && (!directory || !expectedCheckpoint || !/^[a-f0-9]{64}$/.test(expectedCheckpoint))) throw unavailable();
   const connection = await database.connect();
   let held = false;
   const markLost = () => { held = false; };
@@ -24,15 +28,19 @@ export async function openLifecycle(database: Pool, directory: string | undefine
     if (!held) throw unavailable();
     const identity = (await connection.query<{ journal_id: string }>("SELECT journal_id FROM lifecycle_storage WHERE active")).rows[0];
     if (identity && !directory) throw unavailable();
+    // A restored cluster must already be bound to the independent journal in its backup.
+    if (recovery && !identity) throw unavailable();
     const journal = directory ? await ControlJournal.load(directory, identity?.journal_id) : undefined;
     if (journal && !identity) {
       await connection.query("INSERT INTO lifecycle_storage (active,journal_id) VALUES (true,$1)", [journal.identity]);
     }
-    async function reconcile(): Promise<void> {
+    async function reconcile(checkpoint?: string): Promise<void> {
       if (!held) throw unavailable();
       if (!journal) return;
       try {
         const entries = await journal.intents();
+        // Check exactly the snapshot used for replay, before applying any entry from it.
+        if (checkpoint && controlJournalCheckpoint(journal.identity, entries) !== checkpoint) throw unavailable();
         const identities = new Set(entries.map(entry => entry.operationId));
         const applied = new Set((await database.query<{ operation_id: string }>("SELECT operation_id FROM lifecycle_operations"))
           .rows.map(row => row.operation_id));
@@ -46,7 +54,7 @@ export async function openLifecycle(database: Pool, directory: string | undefine
       }
       if (!held) throw unavailable();
     }
-    await reconcile();
+    await reconcile(expectedCheckpoint);
     let tail = Promise.resolve();
     return {
       ...(journal ? { journal } : {}),
