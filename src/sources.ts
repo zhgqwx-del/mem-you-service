@@ -5,12 +5,13 @@ import {
   type Credential, type Descriptor, type Grant, type Scope,
 } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { assertNativeChatOpen, requireNativeChatWriter } from "./native-chat-lifecycle.ts";
+import { queueNativeChatDerivation } from "./native-chat-derivations.ts";
+import { assertNativeChatOpen, requireNativeChatRegistration } from "./native-chat-lifecycle.ts";
 import { ApiError, fingerprint, isRecordDomain, missing, NATIVE_CHAT_DOMAIN, unsupported,
   type InputSelector, type SourceDocument } from "./protocol.ts";
 
 export type FaultPoint = "beforeSyncCommit" | "afterSyncCommit" | "afterReceiveCommit" | "beforeApplyCommit" | "afterApplyCommit"
-  | "afterLifecycleIntent";
+  | "afterLifecycleIntent" | "beforeNativeDerivationCommit" | "afterNativeDerivationCommit";
 export type Fault = (point: FaultPoint) => void;
 export type Receipt = Record<string, unknown> & {
   operation_id: string;
@@ -221,6 +222,7 @@ async function replayNativeChat(
 
 export async function writeSync(
   database: Pool, auth: Credential, key: string, input: SourceDocument, fault?: Fault, expectedScope?: Scope,
+  enableNativeChatDerivation = false,
 ): Promise<Receipt> {
   const requestHash = fingerprint(input);
   let committed = false;
@@ -230,7 +232,7 @@ export async function writeSync(
     const origin = input.origin_ref;
     if (origin) {
       if (!expectedScope) throw missing();
-      await requireNativeChatWriter(client, grant, expectedScope, origin.source_system_id, descriptor.entity_id);
+      await requireNativeChatRegistration(client, grant, expectedScope, origin.source_system_id, descriptor.entity_id);
     }
     await lockOwner(client, grant);
     if (origin) {
@@ -279,6 +281,7 @@ export async function writeSync(
     if (origin) {
       await client.query(`INSERT INTO native_chat_origins (tenant_id,owner_id,source_system_id,conversation_id,item_id,source_id)
         VALUES ($1,$2,$3,$4,$5,$6)`, [...scopeValues(grant), origin.source_system_id, origin.conversation_id, origin.item_id, input.source_id]);
+      if (enableNativeChatDerivation) await queueNativeChatDerivation(client, grant, input, version);
     }
     await bindRetry(client, grant, key, requestHash, id);
     await resolvePendingLinks(client, grant, input, version);

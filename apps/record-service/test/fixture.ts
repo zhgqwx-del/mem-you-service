@@ -73,7 +73,8 @@ function quote(name: string) {
 }
 
 type FixtureAccounts = { a: string; b: string };
-type NativeChatFixture = { sourceSystemId: string; agentId: string; token: string; reader: string; controlToken: string };
+type NativeChatFixture = { sourceSystemId: string; agentId: string; token: string; reader: string; controlToken: string;
+  evidenceToken?: string };
 
 export async function environment(t: TestContext, feedbackAgent?: AgentConfig, historyReaders?: FixtureAccounts,
   lifecycle?: { agentId: string; cleanup: FixtureAccounts; domains?: string[] }, nativeChat?: NativeChatFixture) {
@@ -195,8 +196,13 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     }
   }
   if (nativeChat) {
-    for (const [token, grantId, actions] of [[nativeChat.token, "fixture-native-writer", ["source.write"]],
-      [nativeChat.reader, "fixture-native-reader", ["evidence.read", "context.read"]]] as const) {
+    const nativeGrants: [string, string, string[]][] = [
+      [nativeChat.token, "fixture-native-writer", ["source.write",
+        ...(nativeChat.evidenceToken ? ["memory.write", "memory.revise"] : [])]],
+      [nativeChat.reader, "fixture-native-reader", ["evidence.read", "context.read"]],
+    ];
+    if (nativeChat.evidenceToken) nativeGrants.push([nativeChat.evidenceToken, "fixture-native-evidence", ["evidence.read"]]);
+    for (const [token, grantId, actions] of nativeGrants) {
       await memoryOwner.query(`INSERT INTO grants (token_hash,tenant_id,owner_id,grant_id,agent_id,caller_type,policy_epoch,actions,entities,domains,streams)
         VALUES ($1,$2,$3,$4,$5,'trusted_adapter',1,$6,$7,ARRAY['conversation.input'],ARRAY[]::text[])`,
       [createHash("sha256").update(token).digest("hex"), alice.tenant_id, alice.owner_id, grantId,
@@ -204,6 +210,9 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
     }
     await memoryOwner.query(`INSERT INTO native_chat_registrations (tenant_id,owner_id,grant_id,source_system_id,entity_id)
       VALUES ($1,$2,'fixture-native-writer',$3,$4)`, [alice.tenant_id, alice.owner_id, nativeChat.sourceSystemId, alice.self_subject_id]);
+    if (nativeChat.evidenceToken) await memoryOwner.query(`INSERT INTO native_chat_registrations
+      (tenant_id,owner_id,grant_id,source_system_id,entity_id)
+      VALUES ($1,$2,'fixture-native-evidence',$3,$4)`, [alice.tenant_id, alice.owner_id, nativeChat.sourceSystemId, alice.self_subject_id]);
     await memoryOwner.query(`INSERT INTO lifecycle_service_clients (token_hash,tenant_id,owner_id,agent_id,actions)
       VALUES ($1,$2,$3,$4,ARRAY['native_chat.control'])`,
       [createHash("sha256").update(nativeChat.controlToken).digest("hex"), alice.tenant_id, alice.owner_id, nativeChat.agentId]);
@@ -225,6 +234,7 @@ export async function environment(t: TestContext, feedbackAgent?: AgentConfig, h
       MEMORY_DATABASE_URL: mem.url, MEMORY_DB_SCHEMA: "memory_data", ...portSettings,
       ...(ledgerDir ? { MEMORY_CONTROL_LEDGER_DIR: ledgerDir } : {}),
       ...(nativeChat ? { MEMORY_ENABLE_NATIVE_CHAT: "1" } : {}),
+      ...(nativeChat?.evidenceToken ? { MEMORY_ENABLE_NATIVE_CHAT_DERIVATION: "1" } : {}),
     }, /Memory D1 listening at (http:\/\/127\.0\.0\.1:\d+)/);
     servers.push(server);
     return server;

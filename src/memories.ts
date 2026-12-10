@@ -94,6 +94,10 @@ export function rememberHydration(database: Pool, auth: Credential, key: string,
     await assertSource(client, grant, memory, input);
     if (prior) return prior;
     const scope = scopeValues(grant);
+    const native = await client.query(`SELECT 1 FROM native_chat_memory_slots n JOIN memories m USING (tenant_id,owner_id,memory_id)
+      WHERE (n.tenant_id,n.owner_id)=($1,$2) AND (n.memory_id=$3 OR (m.entity_id,m.source_group_id)=($4,$5))`,
+    [...scope, memory.memory_id, memory.entity_id, memory.source_group_id]);
+    if (native.rowCount) throw missing();
     const existing = (await client.query<{ entity_id: string }>(`SELECT entity_id FROM memories
       WHERE (tenant_id,owner_id,memory_id)=($1,$2,$3)`, [...scope, memory.memory_id])).rows[0];
     if (existing) {
@@ -115,8 +119,10 @@ export function reviseHydration(database: Pool, auth: Credential, key: string, m
   return transaction(database, async client => {
     const grant = await memoryGrant(client, auth, "memory.revise");
     const scope = scopeValues(grant);
-    const memory = (await client.query<Memory>(`SELECT memory_id,entity_id,source_group_id,head_version,erased FROM memories
-      WHERE (tenant_id,owner_id,memory_id)=($1,$2,$3)`, [...scope, memoryId])).rows[0];
+    const memory = (await client.query<Memory>(`SELECT memory_id,entity_id,source_group_id,head_version,erased FROM memories m
+      WHERE (m.tenant_id,m.owner_id,m.memory_id)=($1,$2,$3)
+        AND NOT EXISTS (SELECT 1 FROM native_chat_memory_slots n
+          WHERE (n.tenant_id,n.owner_id,n.memory_id)=(m.tenant_id,m.owner_id,m.memory_id))`, [...scope, memoryId])).rows[0];
     if (!memory || memory.erased) throw missing();
     checkScope(grant, { entity_id: memory.entity_id, domains: memoryDomains });
     const prior = await lookupRetry(client, grant, key, requestHash, route);

@@ -2,6 +2,7 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Pool, PoolClient } from "pg";
 import { authorize, canSee, scopeValues, type Credential, type Descriptor, type Grant } from "./auth.ts";
 import { transaction } from "./db.ts";
+import type { LifecycleAdmission } from "./lifecycle-admission.ts";
 import { ApiError, missing, NATIVE_CHAT_DOMAIN, type EvidenceRequest, type ReadAfter } from "./protocol.ts";
 import type { StoredSource } from "./sources.ts";
 
@@ -84,21 +85,26 @@ async function project(client: PoolClient, grant: Grant, request: EvidenceReques
   return { results, tracking_status: "uncontrolled", freshness: { read_after_satisfied: true } };
 }
 
-export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest, lifecycle = false) {
+export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest, lifecycle?: LifecycleAdmission) {
   const deadline = performance.now() + request.deadline_ms;
-  do {
-    const result = await transaction(database, async (client) => {
+  const timeout = () => new ApiError(504, "FRESHNESS_TIMEOUT", "The requested source state did not become available before the deadline.", true);
+  const observe = async () => {
+    if (performance.now() >= deadline) throw timeout();
+    return transaction(database, async (client) => {
       const grant = await authorize(client, auth, "evidence.read");
-      if (lifecycle && grant.actions.includes("consumer.manage")) {
+      if (lifecycle?.journal && grant.actions.includes("consumer.manage")) {
         throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Use the registered context for this reader.");
       }
       if (!(await readReady(client, grant, request.read_after))) return undefined;
       return project(client, grant, request);
     }, true);
+  };
+  do {
+    const result = await (lifecycle ? lifecycle.run(observe) : observe());
     if (result) return result;
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     await delay(Math.min(remaining, 20));
   } while (performance.now() < deadline);
-  throw new ApiError(504, "FRESHNESS_TIMEOUT", "The requested source state did not become available before the deadline.", true);
+  throw timeout();
 }

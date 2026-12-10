@@ -280,6 +280,12 @@ conversation门禁只约束原聊天user_input lineage及依赖。独立有效ex
 | `/v1/native-chat:check` | 有注册来源的 `source.write` 凭据提交 `source_system_id`、`conversation_id`。回 `status=active/suppressed`，宿主只在 active 时提交正文。写入事务在幂等重放之前复查同一门禁，命中返回 `410 SOURCE_TOMBSTONED` |
 | `/v1/native-chat:deleted` | 独立控制凭据提交 `source_system_id` 和可选 `after_conversation_id`。最多返回 100 个 `conversation_ids`，有后续页时返回 `next_after_conversation_id`。宿主恢复时用此列表重新应用权威会话删除 |
 
+#### DIANDI-013 本机显式声明派生
+
+派生默认关闭。本机同时启用 `MEMORY_ENABLE_NATIVE_CHAT=1`、`MEMORY_ENABLE_NATIVE_CHAT_DERIVATION=1` 和独立生命周期日志时，才对新写入的显式声明排队。示例如 `记住 偏好 reply-style：简洁`、`更正 偏好 reply-style v1：详细`。识别陈述、偏好、约束和待办，值限单行及 160 UTF-8 字节。只读取已经持久化的本人原生用户消息。队列随原来源事务提交，后台在本人范围内检查当前写入授权、策略代次和源现行性，再以槽位及预期版本应用。旧版本的投影正文清空，原新来源引用仍分别对应各自版本。旧来源重投不会再排队。
+
+`POST /v1/native-chat:evidence` 需要独立注册的 `evidence.read` 凭据和显式租户、本人请求头。请求字段为 `source_system_id`、`conversation_id`、`slot` 和 `version`。成功只返回精确 memory 引用、声明种类、`conversation.native-declaration` 结构化投影和来源 ID/版本引用。授权范围内的旧版返回 `409 STALE_REFERENCE`，删除、撤权和不可见返回 `404 NOT_FOUND_OR_NOT_VISIBLE`。本机原聊天正文的普通证据批查和上下文仍保持隔离。
+
 本机已接收的原文副本按会话移除，保留来源身份和无正文的控制回执。撤权保存 `retracted`，删除保存 `deleted`。首版全功能原生召回和消费副本协议继续按上表验收。 [实验计划](../../changes/013-native-chat-control/test-plan.md)
 
 ## 4 追加记忆：`POST /v1/memories:remember`

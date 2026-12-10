@@ -4,6 +4,8 @@
 
 ## 1 当前到底交付了什么
 
+Mono `DIANDI-013` 本机候选以 008 新增显式原生声明的持久派生队列、稳定槽位和精确授权取证。两级原生开关与独立控制日志属于同一启用条件。更正依靠另一条持久来源及版本 CAS，旧投影失效。删除或撤权继续使用原生会话控制，包含清理投影和压住未处理派生。 [范围与验证记录](../changes/014-native-chat-derivation/verification.md)
+
 2026-12-09，Mono `DIANDI-012` 本机候选在 007 增加原生会话级删除、撤权门禁和 Memory 镜像正文清理。启用原生接入时必须使用独立控制日志。恢复以当前控制日志的独立检查点启动，重放完成后才开始监听。宿主可在补投之前检查会话门禁，并在旧库恢复时分页补做已知会话删除。原生正文仍不进入召回或派生。 [实施范围](../changes/013-native-chat-control/design.md) · [验证记录](../changes/013-native-chat-control/verification.md)
 
 2026-12-09，Mono `DIANDI-011` 从 `DIANDI-010` 的本地 Memory 提交继续。本机实验在现有来源接口中注册可信聊天来源，按实际会话和消息绑定唯一计划，重送时复用原 operation。迁移 006 新增注册和身份绑定，实验默认关闭，证据接口不暴露原生正文。原生会话级删除、宿主副本清理和从旧备份恢复持续控制仍待实现。 [实验设计](../changes/012-native-chat-source-binding/design.md) · [验证记录](../changes/012-native-chat-source-binding/verification.md)

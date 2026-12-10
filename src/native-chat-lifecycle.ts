@@ -25,7 +25,7 @@ function generationFor(kind: NativeIntent["controlKind"]) {
   return kind === "deleted" ? 2 : 1;
 }
 
-export async function requireNativeChatWriter(client: PoolClient, grant: Grant, scope: Scope, systemId: string, entityId?: string) {
+export async function requireNativeChatRegistration(client: PoolClient, grant: Grant, scope: Scope, systemId: string, entityId?: string) {
   if (grant.tenant_id !== scope.tenant_id || grant.owner_id !== scope.owner_id || grant.caller_type !== "trusted_adapter"
     || grant.domains.length !== 1 || grant.domains[0] !== NATIVE_CHAT_DOMAIN) throw missing();
   const registration = await client.query(`SELECT 1 FROM native_chat_registrations
@@ -55,16 +55,20 @@ async function gate(client: PoolClient, scope: Scope, origin: Coordinates) {
 }
 
 export async function assertNativeChatOpen(client: PoolClient, scope: Scope, origin: Coordinates) {
-  if (await gate(client, scope, origin)) {
+  if (await nativeChatSuppressed(client, scope, origin)) {
     throw new ApiError(410, "SOURCE_TOMBSTONED", "The registered chat conversation cannot accept messages.");
   }
+}
+
+export async function nativeChatSuppressed(client: PoolClient, scope: Scope, origin: Coordinates): Promise<boolean> {
+  return !!(await gate(client, scope, origin));
 }
 
 export function checkNativeChat(database: Pool, auth: Credential, payload: unknown, scope: Scope) {
   const origin = decode(coordinates, payload);
   return transaction(database, async client => {
     const grant = await authorize(client, auth, "source.write", true);
-    await requireNativeChatWriter(client, grant, scope, origin.source_system_id);
+    await requireNativeChatRegistration(client, grant, scope, origin.source_system_id);
     await lockOwner(client, grant);
     return { status: await gate(client, grant, origin) ? "suppressed" : "active" };
   });
@@ -91,6 +95,9 @@ async function scrubNativeChat(client: PoolClient, intent: NativeIntent) {
   await client.query(`WITH affected AS (
       SELECT source_id FROM native_chat_origins
       WHERE (tenant_id,owner_id,source_system_id,conversation_id)=($1,$2,$3,$4)
+    ), suppressed_jobs AS (
+      UPDATE native_chat_derivation_jobs SET status='suppressed'
+      WHERE (tenant_id,owner_id)=($1,$2) AND source_id IN (SELECT source_id FROM affected) AND status='pending'
     ), scrubbed_sources AS (
       UPDATE source_revisions SET document=$5
       WHERE (tenant_id,owner_id)=($1,$2) AND source_id IN (SELECT source_id FROM affected)

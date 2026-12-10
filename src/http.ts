@@ -11,6 +11,7 @@ import type { LifecycleAdmission } from "./lifecycle-admission.ts";
 import { acknowledgeChanges, readChanges, registerConsumer } from "./lifecycle-consumers.ts";
 import { eraseSource, observeLifecycleOperation, revokeGrant } from "./lifecycle-operations.ts";
 import { rememberHydration, reviseHydration } from "./memories.ts";
+import { readNativeChatEvidence } from "./native-chat-derivations.ts";
 import { checkNativeChat, controlNativeChat, listDeletedNativeChats } from "./native-chat-lifecycle.ts";
 import { ApiError, id, idempotencyKey, invalid, missing, parseEvidence, parsePrepare, parseSource, parseValidate, tooLarge, unsupported } from "./protocol.ts";
 import { observeOperation, writeSync, type Fault } from "./sources.ts";
@@ -97,8 +98,11 @@ function json(response: ServerResponse, status: number, requestId: string, body:
 }
 
 export async function handleMemoryRequest(database: Pool, request: IncomingMessage, response: ServerResponse, fault?: Fault,
-  lifecycle?: LifecycleAdmission, enableNativeChat = false) {
+  lifecycle?: LifecycleAdmission, enableNativeChat = false, enableNativeChatDerivation = false) {
   const requestId = randomUUID();
+  // Read bounded bodies before admission and hold admission only while handling an observation or mutation.
+  const admit = <T>(handler: () => Promise<T>) => lifecycle ? lifecycle.run(handler) : handler();
+  const ok = (handler: () => Promise<object>) => admit(async () => json(response, 200, requestId, await handler()));
   const dispatch = async () => {
     const url = new URL(request.url ?? "/", "http://localhost");
     const auth = credential(request.headers);
@@ -107,78 +111,85 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     const requestKey = () => idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
     if (request.method === "POST" && path === "/v1/sources:upsert") {
       emptyQuery(url);
-      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
+      const key = requestKey();
       const input = parseSource(await jsonBody(request, 65_536), enableNativeChat);
       const scope = input.origin_ref ? nativeScope(request) : undefined;
-      const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope)
-        : await receiveExternal(database, auth, key, input, fault);
-      json(response, result.status === "accepted" ? 202 : 200, requestId, result);
-      return;
+      return admit(async () => {
+        const result = input.mode === "sync" ? await writeSync(database, auth, key, input, fault, scope, enableNativeChatDerivation)
+          : await receiveExternal(database, auth, key, input, fault);
+        json(response, result.status === "accepted" ? 202 : 200, requestId, result);
+      });
     }
     if (request.method === "POST" && enableNativeChat && journal) {
+      if (path === "/v1/native-chat:evidence") {
+        if (!enableNativeChatDerivation) throw unsupported();
+        emptyQuery(url);
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => readNativeChatEvidence(database, auth, payload, nativeScope(request)));
+      }
       if (path === "/v1/native-chat:control") {
         emptyQuery(url);
-        json(response, 200, requestId, await controlNativeChat(database, journal, auth, requestKey(),
-          await jsonBody(request, 4_096), nativeScope(request), fault));
-        return;
+        const key = requestKey();
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => controlNativeChat(database, journal, auth, key, payload, nativeScope(request), fault));
       }
       if (path === "/v1/native-chat:check") {
         emptyQuery(url);
-        json(response, 200, requestId, await checkNativeChat(database, auth, await jsonBody(request, 4_096), nativeScope(request)));
-        return;
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => checkNativeChat(database, auth, payload, nativeScope(request)));
       }
       if (path === "/v1/native-chat:deleted") {
         emptyQuery(url);
-        json(response, 200, requestId, await listDeletedNativeChats(database, auth,
-          await jsonBody(request, 4_096), nativeScope(request)));
-        return;
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => listDeletedNativeChats(database, auth, payload, nativeScope(request)));
       }
     }
     if (request.method === "POST" && path === "/v1/evidence:batchGet") {
       emptyQuery(url);
       const payload = parseEvidence(await jsonBody(request, 262_144));
-      json(response, 200, requestId, await readEvidence(database, auth, payload, !!journal));
+      json(response, 200, requestId, await readEvidence(database, auth, payload, lifecycle));
       return;
     }
     if (request.method === "POST" && path === "/v1/context:prepare") {
       emptyQuery(url);
-      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
+      const key = requestKey();
       const input = parsePrepare(await jsonBody(request, 16_384));
-      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request), !!journal));
+      json(response, 200, requestId, await prepareContext(database, auth, key, input, contextScope(request), lifecycle));
       return;
     }
     if (request.method === "POST" && path === "/v1/bundles:validate") {
       emptyQuery(url);
-      json(response, 200, requestId, await validateContext(database, auth, parseValidate(await jsonBody(request, 16_384)), contextScope(request), !!journal));
+      const input = parseValidate(await jsonBody(request, 16_384));
+      json(response, 200, requestId, await validateContext(database, auth, input, contextScope(request), lifecycle));
       return;
     }
     if (journal) {
       if (request.method === "POST" && path === "/v1/forget") {
         emptyQuery(url);
-        json(response, 200, requestId, await eraseSource(database, journal, auth, requestKey(),
-          await jsonBody(request, 4_096), contextScope(request), fault));
-        return;
+        const key = requestKey();
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => eraseSource(database, journal, auth, key, payload, contextScope(request), fault));
       }
       if (request.method === "POST" && path === "/v1/access:apply") {
         emptyQuery(url);
-        json(response, 200, requestId, await revokeGrant(database, journal, auth, requestKey(),
-          await jsonBody(request, 4_096), contextScope(request), fault));
-        return;
+        const key = requestKey();
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => revokeGrant(database, journal, auth, key, payload, contextScope(request), fault));
       }
       if (request.method === "POST" && path === "/v1/consumers:register") {
         emptyQuery(url);
-        json(response, 200, requestId, await registerConsumer(database, auth, requestKey(),
-          await jsonBody(request, 4_096), contextScope(request)));
-        return;
+        const key = requestKey();
+        const payload = await jsonBody(request, 4_096);
+        return ok(() => registerConsumer(database, auth, key, payload, contextScope(request)));
       }
       const ack = /^\/v1\/consumers\/([^/]+):ack$/.exec(path);
       if (request.method === "POST" && ack) {
         emptyQuery(url);
         const consumer = id.safeParse(ack[1]);
         if (!consumer.success) throw invalid("Invalid consumer identifier.");
-        json(response, 200, requestId, await acknowledgeChanges(database, auth, consumer.data, requestKey(),
-          await jsonBody(request, 16_384), contextScope(request)));
-        return;
+        const key = requestKey();
+        const payload = await jsonBody(request, 16_384);
+        return ok(() => acknowledgeChanges(database, auth, consumer.data, key, payload, contextScope(request)));
       }
       if (request.method === "GET" && path === "/v1/changes") {
         emptyBody(request);
@@ -192,24 +203,23 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
         if (!consumer.success || !cursor.success || !/^\d{1,3}$/.test(limit) || Number(limit) < 1 || Number(limit) > 200) {
           throw invalid("Invalid change feed query.");
         }
-        json(response, 200, requestId, await readChanges(database, auth, consumer.data, cursor.data, Number(limit), contextScope(request)));
-        return;
+        return ok(() => readChanges(database, auth, consumer.data, cursor.data, Number(limit), contextScope(request)));
       }
     }
     if (request.method === "POST" && path === "/v1/memories:remember") {
       emptyQuery(url);
-      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
-      json(response, 200, requestId, await rememberHydration(database, auth, key, await jsonBody(request, 16_384)));
-      return;
+      const key = requestKey();
+      const payload = await jsonBody(request, 16_384);
+      return ok(() => rememberHydration(database, auth, key, payload));
     }
     const revision = /^\/v1\/memories\/([^/]+):revise$/.exec(path);
     if (request.method === "POST" && revision) {
       emptyQuery(url);
       const memoryId = id.safeParse(revision[1]);
       if (!memoryId.success) throw invalid("Invalid memory identifier.");
-      const key = idempotencyKey(typeof request.headers["idempotency-key"] === "string" ? request.headers["idempotency-key"] : undefined);
-      json(response, 200, requestId, await reviseHydration(database, auth, key, memoryId.data, await jsonBody(request, 16_384)));
-      return;
+      const key = requestKey();
+      const payload = await jsonBody(request, 16_384);
+      return ok(() => reviseHydration(database, auth, key, memoryId.data, payload));
     }
     const target = /^\/v1\/operations\/([^/]+)$/.exec(path);
     if (request.method === "GET" && target) {
@@ -218,18 +228,19 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
       if (!operationId.success) throw invalid("Invalid operation identifier.");
       const { wait, after } = getPoll(url);
       if (journal) {
-        const control = await observeLifecycleOperation(database, auth, operationId.data);
+        const control = await admit(() => observeLifecycleOperation(database, auth, operationId.data));
         if (control) {
           json(response, 200, requestId, control);
           return;
         }
       }
       const deadline = performance.now() + wait;
-      let state = await observeOperation(database, auth, operationId.data);
+      const observe = () => admit(() => observeOperation(database, auth, operationId.data));
+      let state = await observe();
       while (!response.destroyed && wait > 0 && performance.now() < deadline
         && (after === undefined ? state.status === "accepted" : state.revision <= after)) {
         await delay(Math.min(25, Math.max(0, deadline - performance.now())));
-        state = await observeOperation(database, auth, operationId.data);
+        if (!response.destroyed) state = await observe();
       }
       if (!response.destroyed) json(response, 200, requestId, state);
       return;
@@ -237,15 +248,15 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     if (request.method === "GET" && path === "/v1/capabilities") {
       emptyBody(request);
       emptyQuery(url);
-      await transaction(database, (client) => authorize(client, auth, "service.discover"), true);
-      json(response, 200, requestId, journal ? { ...capabilities,
-        features: [...capabilities.features, "forget", "changes", "consumer_ack"],
-        consumer_profiles: ["local_hydration_lifecycle", "local_weight_lifecycle"] } : capabilities);
-      return;
+      return ok(async () => {
+        await transaction(database, (client) => authorize(client, auth, "service.discover"), true);
+        return journal ? { ...capabilities, features: [...capabilities.features, "forget", "changes", "consumer_ack"],
+          consumer_profiles: ["local_hydration_lifecycle", "local_weight_lifecycle"] } : capabilities;
+      });
     }
     if ((request.method === "POST" && (disabledPosts.has(path) || disabledOperation.test(path)))
       || (request.method === "GET" && path === "/v1/changes")) {
-      await transaction(database, (client) => authorize(client, auth, "service.discover"), true);
+      await admit(() => transaction(database, (client) => authorize(client, auth, "service.discover"), true));
       request.resume();
       throw unsupported();
     }
@@ -253,8 +264,7 @@ export async function handleMemoryRequest(database: Pool, request: IncomingMessa
     throw missing();
   };
   try {
-    if (lifecycle) await lifecycle.run(dispatch);
-    else await dispatch();
+    await dispatch();
   } catch (error) {
     if (response.destroyed) return;
     request.resume();

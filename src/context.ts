@@ -6,6 +6,7 @@ import { transaction } from "./db.ts";
 import { readReady } from "./evidence.ts";
 import { planHydrationQuery } from "./hydration-query.ts";
 import { parseHydrationCalendarDate } from "./hydration-time-query.ts";
+import type { LifecycleAdmission } from "./lifecycle-admission.ts";
 import { assertConsumerContext } from "./lifecycle-consumers.ts";
 import { ApiError, fingerprint, hash, isRecordDomain, missing, unsupported,
   type PrepareRequest, type RecordDomain, type ValidateRequest } from "./protocol.ts";
@@ -195,11 +196,12 @@ const bundleExpired = () => new ApiError(410, "BUNDLE_EXPIRED", "The prepared ev
 const freshnessTimeout = () => new ApiError(504, "FRESHNESS_TIMEOUT", "The requested history was not verified before the deadline.", true);
 
 async function withFreshness<T>(database: Pool, deadlineMs: number, readOnly: boolean,
-  attempt: (client: PoolClient) => Promise<T | undefined>): Promise<T> {
+  lifecycle: LifecycleAdmission | undefined, attempt: (client: PoolClient) => Promise<T | undefined>): Promise<T> {
   const deadline = performance.now() + deadlineMs;
-  do {
-    const remaining = Math.max(1, Math.ceil(deadline - performance.now()));
-    const result = await transaction(database, async client => {
+  const observe = async () => {
+    const remaining = Math.ceil(deadline - performance.now());
+    if (remaining <= 0) throw freshnessTimeout();
+    return transaction(database, async client => {
       await client.query("SELECT set_config('statement_timeout',$1,true)", [`${remaining}ms`]);
       const value = await attempt(client);
       if (value !== undefined && performance.now() >= deadline) throw freshnessTimeout();
@@ -208,6 +210,9 @@ async function withFreshness<T>(database: Pool, deadlineMs: number, readOnly: bo
       if (error?.code === "57014") throw freshnessTimeout();
       throw error;
     });
+  };
+  do {
+    const result = await (lifecycle ? lifecycle.run(observe) : observe());
     if (result !== undefined) return result;
     const wait = Math.min(20, deadline - performance.now());
     if (wait > 0) await delay(wait);
@@ -215,15 +220,17 @@ async function withFreshness<T>(database: Pool, deadlineMs: number, readOnly: bo
   throw freshnessTimeout();
 }
 
-export function prepareContext(database: Pool, auth: Credential, key: string, request: PrepareRequest, expectedScope?: Scope, lifecycle = false) {
-  if (!lifecycle && request.consumer_id) throw unsupported();
-  return withFreshness(database, request.deadline_ms, false, async client => {
+export function prepareContext(database: Pool, auth: Credential, key: string, request: PrepareRequest, expectedScope?: Scope,
+  lifecycle?: LifecycleAdmission) {
+  const journal = lifecycle?.journal;
+  if (!journal && request.consumer_id) throw unsupported();
+  return withFreshness(database, request.deadline_ms, false, lifecycle, async client => {
     const grant = await contextGrant(client, auth, expectedScope, true);
     const { domains, reference_source } = request;
     const [domain] = domains;
     checkScope(grant, { entity_id: request.about_entity_id, domains });
     await lockOwner(client, grant);
-    const consumer = lifecycle ? await assertConsumerContext(client, grant, request.consumer_id, request.turn_ref.session_id, domain) : undefined;
+    const consumer = journal ? await assertConsumerContext(client, grant, request.consumer_id, request.turn_ref.session_id, domain) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
 
     const scope = [...scopeValues(grant), grant.grant_id];
@@ -295,11 +302,12 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
   });
 }
 
-export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope, lifecycle = false) {
-  if (!lifecycle && request.consumer_id) throw unsupported();
-  return withFreshness(database, request.deadline_ms, true, async client => {
+export function validateContext(database: Pool, auth: Credential, request: ValidateRequest, expectedScope?: Scope, lifecycle?: LifecycleAdmission) {
+  const journal = lifecycle?.journal;
+  if (!journal && request.consumer_id) throw unsupported();
+  return withFreshness(database, request.deadline_ms, true, lifecycle, async client => {
     const grant = await contextGrant(client, auth, expectedScope);
-    const consumer = lifecycle ? await assertConsumerContext(client, grant, request.consumer_id) : undefined;
+    const consumer = journal ? await assertConsumerContext(client, grant, request.consumer_id) : undefined;
     if (!(await readReady(client, grant, request.read_after))) return undefined;
     const { rows } = await client.query<Bundle>(`SELECT * FROM context_bundles
       WHERE (tenant_id,owner_id,grant_id)=($1,$2,$3) AND bundle_id=ANY($4::text[])`,
