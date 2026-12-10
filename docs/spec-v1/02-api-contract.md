@@ -154,6 +154,8 @@ capabilities只列实际启用feature；未列能力视为false，调用已定�
 
 context/search/facts响应必填coverage.time_basis（occurred/recorded_at）、coverage.snapshot_at（timestamp）、coverage.resolved_time_range（请求未筛时间时null，否则完整from/to）。所有缺省时间边界按该snapshot_at一次解析，cursor后续页沿用，不能每页向前滚动。memory的recorded_at按01：取当前revision全部required来源的recorded_at最小值，无来源的agent_note取真实session lineage接收时刻；不是known_from或抽取/摘要生成时间。
 
+本机饮水 `context:prepare` 可从 `current_input.text` 识别单个明确日历日，按 `time_basis` 与每条来源对应的时区匹配。发生时间以来源的 IANA 时区、原有时间精度及区间边界为准。自然语言的日历日没有统一的请求时区或 `time_range`，响应的 `resolved_time_range` 保持 `null`。
+
 这些字段回显的是检索窗口，不放宽grant：授权时间始终按事实发生/有效时间检查，不能通过time_basis=recorded_at读到授权窗外的旧事实。source/memory引用必须包含各自版本；原文仅在源和grant允许的投影中返回。响应的diagnostics不得夹带被过滤候选、隐藏原文或跨域计数。
 
 ### 2.6 所有记忆正文读取的用途与失效追踪
@@ -398,6 +400,8 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 | `degrade_policy` | enum `allow_safe_partial` / `require_planned_channels` | 默认allow_safe_partial；允许缺通道不允许旧版本、撤权或未满足read_after |
 
 计划通道由服务的固定查询策略按已发布release manifest、purpose及当前授权范围确定，不能由模型临时要求增加/移除以绕过严格模式。wire通道名称闭枚举为 `recent / lexical / vector / structured / profile_open_items`；未获权限或对当前purpose不适用的通道不进入计划，也不出现在missing_channels。
+
+本机饮水切片使用 `current_input.text` 中的明确历史线索选择 `lexical` 或 `structured`。词法查询匹配已有来源文本，明确量值与来源的正式毫升字段比较，指定日匹配本地日历日。排序前始终执行授权、来源现行状态及当前输入排除。匹配的来源仍按既有证据投影交付。符合条件的指定证据不存在时返回空结果，普通饮水反馈可继续使用 `recent`。明确退出本次历史使用的请求可以返回空结果，授权和一致性检查仍先执行。
 
 本次授权/用途内的必要约束先独立核对完整性，不受普通候选top-k/6项偏好或160候选cap静默截断。约束及最低元数据无法装入token_budget、max_items或32KiB时返回422 TOKEN_BUDGET_TOO_SMALL，details.limit_kind为token_budget/max_items/content_bytes，不发布可用bundle；约束适用性/当前性无法核验时返回503 FRESHNESS_UNAVAILABLE，到deadline为504 FRESHNESS_TIMEOUT，即使allow_safe_partial也不能丢约束后交付正文。
 

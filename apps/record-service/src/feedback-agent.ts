@@ -6,6 +6,8 @@ import { keySchema } from "./protocol.ts";
 export type Transport = (request: Request) => Promise<Response>;
 export type AgentConfig = { origin: string; tenantId: string; apiKey: string; id: string; version: number; historySigningKey?: string };
 type SourceReference = { sourceId: string; sourceGroupId: string };
+export type HistoryQuery = { text: string; timeBasis: "recorded_at" | "occurred" };
+export const historyQuerySchema = z.string().refine(value => value.trim().length > 0 && Buffer.byteLength(value, "utf8") <= 4_096);
 
 export const outcomeSchema = z.discriminatedUnion("status", [
   z.object({ status: z.literal("failed") }),
@@ -76,16 +78,17 @@ export function feedbackAgent(config: AgentConfig, transport: Transport) {
       const value = await request(scope, "/v1/sessions", session, 201, { agentId: id, agentVersion: version });
       if (value?.tenantId === scope.tenant_id && value.userId === scope.owner_id) return value.id;
     },
-    async submit(scope: Scope, sessionId: string, key: string, facts: object, source?: SourceReference) {
+    async submit(scope: Scope, sessionId: string, key: string, facts: object, source?: SourceReference, historyQuery?: HistoryQuery) {
       const metadata: Record<string, unknown> = { diandiFeedbackKey: key };
       if (signingKey) {
         if (!source) throw new Error("Cannot authorize history without the current record source");
         const { sourceId, sourceGroupId } = source;
         const entityId = scope.self_subject_id;
+        const queryFields = historyQuery ? [historyQuery.text, historyQuery.timeBasis] : [];
         const signature = createHmac("sha256", signingKey)
-          .update(JSON.stringify([tenantId, scope.owner_id, sessionId, key, entityId, sourceId, sourceGroupId]), "utf8")
+          .update(JSON.stringify([tenantId, scope.owner_id, sessionId, key, entityId, sourceId, sourceGroupId, ...queryFields]), "utf8")
           .digest("hex");
-        metadata.diandiHistory = { entityId, sourceId, sourceGroupId, signature };
+        metadata.diandiHistory = { entityId, sourceId, sourceGroupId, signature, ...(historyQuery ? { historyQuery } : {}) };
       }
       const response = await request(scope, `/v1/sessions/${sessionId}/turns`, z.object({ turn }), 202, {
         input: [{ type: "text", text: JSON.stringify(facts) }], metadata,

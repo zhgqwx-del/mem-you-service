@@ -1,8 +1,10 @@
 import type { Pool } from "pg";
 import { z } from "zod";
 import { transaction } from "../../../src/db.ts";
+import { parseHydrationCalendarDate } from "../../../src/hydration-time-query.ts";
 import { createVerifier, currentScope, type Scope } from "./auth.ts";
-import { feedbackAgent, outcomeSchema, serviceOrigin, type AgentConfig, type Transport } from "./feedback-agent.ts";
+import { feedbackAgent, historyQuerySchema, outcomeSchema, serviceOrigin,
+  type AgentConfig, type HistoryQuery, type Transport } from "./feedback-agent.ts";
 import { fingerprint, invalid, keySchema, notFound, parseKey, parseOperation, RecordError, type RecordInput } from "./protocol.ts";
 
 const operationPath = "/v1/record-operations";
@@ -21,10 +23,12 @@ type Drink = z.infer<typeof recordSchema>;
 type Outcome = z.infer<typeof outcomeSchema>;
 type StoredOutcome = z.infer<typeof storedOutcome>;
 type Phase = "ready" | "creating_session" | "session_ready" | "posting_turn" | "turn_known" | "finished";
+type Submission = { input: RecordInput; requested: boolean; historyQuery?: string };
 type Binding = {
   subject_id: string;
   requested: boolean;
   request_hash: string;
+  history_query_hash: string | null;
   operation_id: string | null;
   phase: Phase;
   session_id: string | null;
@@ -112,13 +116,13 @@ export function createRecordFeedback(options: {
   }
 
   async function progress(scope: Scope, values: readonly string[], row: Binding,
-    receipt: Receipt, record: Drink, dispatch: boolean): Promise<Feedback> {
+    receipt: Receipt, record: Drink, submission?: Submission): Promise<Feedback> {
     if (!row.requested) return { status: "skipped" };
     const pending = () => ({ status: "pending" as const, sessionId: row.session_id, turnId: row.turn_id });
     if (scope.tenant_id !== options.agent.tenantId) return pending();
     const feedbackKey = "diandi-feedback-" + fingerprint([scope.tenant_id, scope.owner_id, receipt.operation_id]);
 
-    if (row.phase === "ready" && dispatch) {
+    if (row.phase === "ready" && submission) {
       const claim = await advance(values, "ready", "creating_session");
       if (!claim) return pending();
       const sessionId = await agent.create(scope);
@@ -128,16 +132,20 @@ export function createRecordFeedback(options: {
 
     const sessionId = row.session_id;
     if (!sessionId) return pending();
-    if (row.phase === "session_ready" && dispatch) {
+    if (row.phase === "session_ready" && submission) {
       const source = options.agent.historySigningKey ? await currentSource(scope, receipt).catch(() => undefined) : undefined;
       if (options.agent.historySigningKey && !source) return pending();
       const claim = await advance(values, "session_ready", "posting_turn");
       if (!claim) return pending();
       row = claim;
       const { record_id, record_version, ...facts } = record;
+      const text = submission.historyQuery;
+      const query: HistoryQuery | undefined = text === undefined ? undefined : {
+        text, timeBasis: parseHydrationCalendarDate(text) ? "occurred" : "recorded_at",
+      };
       const turnId = await agent.submit(scope, sessionId, feedbackKey, {
         intent: "requested", record: facts, receipt: { status: receipt.status, record_version },
-      }, source);
+      }, source, query);
       if (turnId) row = (await advance(values, "posting_turn", "turn_known", { turnId })) ?? row;
     }
 
@@ -168,21 +176,24 @@ export function createRecordFeedback(options: {
     return row.outcome ? { ...outcomeSchema.parse(row.outcome), sessionId, turnId } : pending();
   }
 
-  async function execute(authorization: string, key: string, submission?: { input: RecordInput; requested: boolean }) {
+  async function execute(authorization: string, key: string, submission?: Submission) {
     const identity = await verify(authorization);
     const { scope, values, row } = await transaction(database, async client => {
       const scope = await currentScope(client, identity);
       const values = [scope.tenant_id, scope.owner_id, key];
       const hash = submission && fingerprint(submission.input);
+      const queryHash = submission?.historyQuery === undefined ? null : fingerprint(submission.historyQuery);
       if (submission) {
         await client.query(`INSERT INTO record_feedback
-          (tenant_id,owner_id,client_operation_id,subject_id,request_hash,requested) VALUES ($1,$2,$3,$4,$5,$6)
+          (tenant_id,owner_id,client_operation_id,subject_id,request_hash,requested,history_query_hash) VALUES ($1,$2,$3,$4,$5,$6,$7)
           ON CONFLICT (tenant_id,owner_id,client_operation_id) DO NOTHING`,
-        [...values, scope.self_subject_id, hash, submission.requested]);
+        [...values, scope.self_subject_id, hash, submission.requested, queryHash]);
       }
       const row = (await client.query<Binding>(`SELECT * FROM record_feedback WHERE ${selectors}`, values)).rows[0];
       if (!row || row.subject_id !== scope.self_subject_id) throw notFound();
-      if (submission && (row.request_hash !== hash || row.requested !== submission.requested)) throw conflict();
+      if (submission && (row.request_hash !== hash || row.requested !== submission.requested || row.history_query_hash !== queryHash)) {
+        throw conflict();
+      }
       return { scope, values, row };
     });
 
@@ -202,15 +213,18 @@ export function createRecordFeedback(options: {
       RETURNING *`,
     [...values, scope.self_subject_id, receipt.operation_id])).rows[0];
     if (!binding) throw unavailable();
-    const feedback = await progress(scope, values, binding, receipt, record, submission !== undefined);
+    const feedback = await progress(scope, values, binding, receipt, record, submission);
     return { receipt, record, feedback };
   }
 
   return {
-    submit(authorization: string, clientOperationId: string, input: unknown, requested = false) {
+    submit(authorization: string, clientOperationId: string, input: unknown, requested = false, historyQuery?: string) {
       const parsed = parseOperation(input);
       if (parsed.kind !== "confirmed_drink" || typeof requested !== "boolean") throw invalid();
-      return execute(authorization, parseKey(clientOperationId), { input: parsed, requested });
+      if (historyQuery !== undefined && (!requested || !options.agent.historySigningKey || !historyQuerySchema.safeParse(historyQuery).success)) {
+        throw invalid();
+      }
+      return execute(authorization, parseKey(clientOperationId), { input: parsed, requested, historyQuery });
     },
     read(authorization: string, clientOperationId: string) {
       return execute(authorization, parseKey(clientOperationId));

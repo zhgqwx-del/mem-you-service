@@ -4,6 +4,8 @@ import type { Pool, PoolClient } from "pg";
 import { authorize, checkScope, lockOwner, scopeValues, type Credential, type Grant, type Scope } from "./auth.ts";
 import { transaction } from "./db.ts";
 import { readReady } from "./evidence.ts";
+import { planHydrationQuery } from "./hydration-query.ts";
+import { parseHydrationCalendarDate } from "./hydration-time-query.ts";
 import { assertConsumerContext } from "./lifecycle-consumers.ts";
 import { ApiError, fingerprint, hash, missing, unsupported, type PrepareRequest, type ValidateRequest } from "./protocol.ts";
 import type { StoredSource } from "./sources.ts";
@@ -11,6 +13,8 @@ import type { StoredSource } from "./sources.ts";
 const ttlMs = 5 * 60 * 1_000;
 const purpose = "respond_to_record";
 const domains = ["hydration"];
+type RankedChannel = "lexical" | "structured";
+type Recall = ReturnType<typeof planHydrationQuery> & { date?: string };
 
 type Source = {
   source_id: string;
@@ -30,6 +34,7 @@ type Metadata = {
   snapshot_at: string;
   requested_tokens: number;
   truncated: boolean;
+  channel?: RankedChannel;
 };
 type Bundle = {
   bundle_id: string;
@@ -48,11 +53,28 @@ type Selection = {
   timeBasis?: PrepareRequest["time_basis"];
   exclude?: PrepareRequest["current_input"];
   ids?: string[];
+  recall?: Recall;
   limit: number;
 };
 
+// Match the named calendar day in the source's timezone. The request does not
+// supply a timezone from which to construct one global UTC interval.
+const localDayMatch = `CASE
+  WHEN $8='recorded_at' THEN
+    ((r.document->>'recorded_at')::timestamptz AT TIME ZONE (r.document->>'timezone'))::date=$10::date
+  WHEN event.precision='day' THEN event.start::date=$10::date
+  WHEN event.precision IN ('minute','second') THEN
+    (event.start::timestamptz AT TIME ZONE event.zone)::date=$10::date
+  WHEN event.precision='interval' THEN
+    (event.start IS NULL OR event.start::timestamptz < (($10::date + 1)::timestamp AT TIME ZONE event.zone)) AND
+    (event.finish IS NULL OR event.finish::timestamptz > ($10::date::timestamp AT TIME ZONE event.zone))
+  ELSE false END`;
+
 async function sources(client: PoolClient, grant: Grant, selection: Selection): Promise<Source[]> {
   if (selection.ids?.length === 0) return [];
+  const recall = selection.recall;
+  const ranked = recall && (recall.lexical.length > 0 || recall.amountsMl.length > 0 || recall.date !== undefined);
+  const date = recall?.date ?? null;
   const { rows } = await client.query<Source>(
     `SELECT s.source_id,s.head_version,r.document,(o.result->>'visibility_generation')::double precision AS generation
        FROM sources s
@@ -60,6 +82,16 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
        JOIN external_bindings b ON (b.tenant_id,b.owner_id,b.source_id,b.source_version)=(s.tenant_id,s.owner_id,s.source_id,s.head_version)
        JOIN external_streams e ON (e.tenant_id,e.owner_id,e.stream_id)=(b.tenant_id,b.owner_id,b.stream_id)
        JOIN operations o ON o.operation_id=r.operation_id
+       ${ranked ? `CROSS JOIN LATERAL (
+         SELECT r.document#>>'{occurred,time_precision}' AS precision, r.document#>>'{occurred,occurred_from}' AS start,
+           r.document#>>'{occurred,occurred_to}' AS finish, r.document#>>'{occurred,timezone}' AS zone
+       ) event
+       CROSS JOIN LATERAL (
+         SELECT COALESCE(sum(concept.weight),0) AS lexical_score
+         FROM jsonb_to_recordset($11::jsonb) AS concept(alternatives text[], weight integer)
+         WHERE EXISTS (SELECT 1 FROM unnest(concept.alternatives) AS term
+           WHERE strpos(lower(normalize(r.document#>>'{content,text}', NFKC)), term) > 0)
+       ) score` : ""}
        WHERE (s.tenant_id,s.owner_id)=($1,$2) AND s.entity_id=$3
          AND s.kind='external_record' AND s.domains=ARRAY['hydration']::text[] AND b.stream_id=ANY($4::text[])
          AND r.document->>'lifecycle'='active' AND r.document->>'authority_kind'='external_committed'
@@ -68,25 +100,30 @@ async function sources(client: PoolClient, grant: Grant, selection: Selection): 
          AND e.health<>'quarantined'
          AND ($5::text IS NULL OR s.source_id<>$5) AND ($6::text IS NULL OR s.group_id<>$6)
          AND ($7::text[] IS NULL OR s.source_id=ANY($7))
-         AND ($8::text <> 'occurred' OR r.document#>>'{occurred,occurred_from}' IS NOT NULL)
-       ORDER BY CASE WHEN $8='occurred' THEN
+         AND ($8::text <> 'occurred' OR r.document#>>'{occurred,occurred_from}' IS NOT NULL
+              ${date ? "OR r.document#>>'{occurred,occurred_to}' IS NOT NULL" : ""})
+         ${ranked ? `AND ($10::date IS NULL OR (${localDayMatch}))
+         AND (cardinality($12::numeric[]) = 0 OR (r.document#>>'{content,structured,data,value}')::numeric=ANY($12))
+         AND ($10::date IS NOT NULL OR cardinality($12::numeric[]) > 0 OR score.lexical_score > 0)` : ""}
+       ORDER BY ${ranked ? "score.lexical_score DESC," : ""} CASE WHEN $8='occurred' THEN
            CASE WHEN r.document#>>'{occurred,time_precision}'='day' THEN
              (r.document#>>'{occurred,occurred_from}')::date::timestamp AT TIME ZONE (r.document#>>'{occurred,timezone}')
            ELSE (r.document#>>'{occurred,occurred_from}')::timestamptz END
-         ELSE (r.document->>'recorded_at')::timestamptz END DESC, s.source_id
+         ELSE (r.document->>'recorded_at')::timestamptz END DESC NULLS LAST, s.source_id
        LIMIT $9`,
     [...scopeValues(grant), selection.entityId, grant.streams, selection.exclude?.source_id ?? null,
-      selection.exclude?.source_group_id ?? null, selection.ids ?? null, selection.timeBasis ?? "recorded_at", selection.limit],
+      selection.exclude?.source_group_id ?? null, selection.ids ?? null, selection.timeBasis ?? "recorded_at", selection.limit,
+      ...(ranked ? [date, JSON.stringify(recall.lexical), recall.amountsMl] : [])],
   );
   return rows;
 }
 
-function bundleBody(visible: Source[], truncated: boolean) {
+function bundleBody(visible: Source[], truncated: boolean, channel?: RankedChannel) {
   const items = visible.map(source => ({
     authority_kind: "external_committed",
     content: { structured: source.document.content!.structured! },
     source_refs: [{ source_id: source.source_id, source_version: Number(source.head_version) }],
-    selection_reason: "recent",
+    selection_reason: channel ?? "recent",
     usage: "historical_context_only",
     ...(source.document.occurred ? { occurred: source.document.occurred } : {}),
     recorded_at: source.document.recorded_at,
@@ -126,7 +163,8 @@ async function currentSources(client: PoolClient, grant: Grant, bundle: Bundle):
 }
 
 function bundleResponse(bundle: Bundle, visible: Source[]) {
-  const body = bundleBody(visible, bundle.metadata.truncated);
+  const { channel } = bundle.metadata;
+  const body = bundleBody(visible, bundle.metadata.truncated, channel);
   if (`sha256:${hash(body.canonical_injection)}` !== bundle.bundle_hash) throw invalidated();
   return {
     ...body,
@@ -136,7 +174,7 @@ function bundleResponse(bundle: Bundle, visible: Source[]) {
     result_status: visible.length ? "ready" : "empty",
     expires_at: bundle.expires_at.toISOString(),
     snapshot: bundle.snapshot,
-    freshness: { read_after_satisfied: true, channels: { recent: "current" } },
+    freshness: { read_after_satisfied: true, channels: { [channel ?? "recent"]: "current" } },
     budget: { requested_tokens: bundle.metadata.requested_tokens,
       used_tokens: Buffer.byteLength(body.canonical_injection), budget_accounting: "estimate", truncated: bundle.metadata.truncated },
     next_actions: [],
@@ -199,15 +237,19 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
       throw new ApiError(409, "PREPARATION_REVISION_CONFLICT", "The local consumer can bind one protected bundle.");
     }
 
-    const candidates = await sources(client, grant, { entityId: request.about_entity_id,
-      timeBasis: request.time_basis, exclude: request.current_input, limit: request.max_items + 1 });
+    const text = request.current_input.text;
+    const recall = { ...planHydrationQuery(text), date: parseHydrationCalendarDate(text) };
+    const channel = recall.suppressHistory ? undefined : recall.date || recall.amountsMl.length > 0 ? "structured"
+      : recall.lexical.length > 0 ? "lexical" : undefined;
+    const candidates = recall.suppressHistory ? [] : await sources(client, grant, { entityId: request.about_entity_id,
+      timeBasis: request.time_basis, exclude: request.current_input, recall, limit: request.max_items + 1 });
     const visible = candidates.slice(0, request.max_items);
     let truncated = visible.length < candidates.length;
-    let body = bundleBody(visible, truncated);
+    let body = bundleBody(visible, truncated, channel);
     while (visible.length > 1 && Buffer.byteLength(body.canonical_injection) > request.token_budget) {
       visible.pop();
       truncated = true;
-      body = bundleBody(visible, truncated);
+      body = bundleBody(visible, truncated, channel);
     }
     if (Buffer.byteLength(body.canonical_injection) > request.token_budget) {
       throw new ApiError(422, "TOKEN_BUDGET_TOO_SMALL", "The minimum context cannot fit the requested budget.", false, { limit_kind: "token_budget" });
@@ -217,7 +259,7 @@ export function prepareContext(database: Pool, auth: Credential, key: string, re
       bundle_id: randomUUID(), entity_id: request.about_entity_id, request_hash: requestHash,
       bundle_hash: `sha256:${hash(body.canonical_injection)}`, expires_at: new Date(now.getTime() + ttlMs),
       consumer_id: consumer?.consumer_id ?? null, lifecycle_invalidated: false,
-      metadata: { time_basis: request.time_basis, snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated },
+      metadata: { time_basis: request.time_basis, snapshot_at: now.toISOString(), requested_tokens: request.token_budget, truncated, channel },
       snapshot: {
         policy_epoch: Number(grant.policy_epoch),
         visibility_generation: Math.max(0, ...visible.map(source => source.generation)),

@@ -31,16 +31,21 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   const owner = env.tokens.a;
   const other = env.tokens.b;
 
-  async function result(key: string, productToken: string, amount?: string, requested = true): Promise<ProductResult> {
-    const body = amount === undefined ? undefined : { amount, requested, occurred_at: drink.occurred_at, timezone: drink.timezone };
+  const drinkBody = (amount: string, requested: boolean, historyQuery?: string) => ({
+    amount, requested, occurred_at: drink.occurred_at, timezone: drink.timezone,
+    ...(historyQuery === undefined ? {} : { history_query: historyQuery }),
+  });
+
+  async function result(key: string, productToken: string, amount?: string, requested = true, historyQuery?: string): Promise<ProductResult> {
+    const body = amount === undefined ? undefined : drinkBody(amount, requested, historyQuery);
     const response = await env.record("/v1/drink-feedback/" + key, productToken, body);
     assert.equal(response.status, 200, `RecordService request ${key}`);
     assert.equal(response.body.receipt.status, "committed");
     return response.body as ProductResult;
   }
 
-  async function feedback(key: string, productToken: string, ownerId: string, amount: string, marker: string) {
-    const submitted = await result(key, productToken, amount);
+  async function feedback(key: string, productToken: string, ownerId: string, amount: string, marker: string, historyQuery?: string) {
+    const submitted = await result(key, productToken, amount, true, historyQuery);
     const completed = await eventually(async () => {
       const current = await result(key, productToken);
       return current.feedback.status === "completed" ? current : undefined;
@@ -118,7 +123,19 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   const aEvent = await applied(aRecord);
   const sourceA = aEvent.document.source_id;
   assert.deepEqual(await memoryAmount(sourceA, aEvent.memory_operation_id, "631"), { revisions: 1, inbox: 1 });
-  const aOld = await feedback("d3-before-erase", owner, alice.owner_id, "432", "diandi004-a-before-erase");
+  const distractor = await applied(await result("d6-distractor-a", owner, "832", false));
+  const historyQuery = "找一下之前 0.631 升的饮水记录";
+  const aOld = await feedback("d3-before-erase", owner, alice.owner_id, "432", "diandi004-a-before-erase", historyQuery);
+  assert.deepEqual(await result("d3-before-erase", owner, "432", true, historyQuery), aOld.completed);
+  for (const query of ["找一下之前 0.832 升的饮水记录", undefined]) {
+    const conflict = await env.record("/v1/drink-feedback/d3-before-erase", owner, drinkBody("432", true, query));
+    assert.equal(conflict.status, 409);
+    assert.equal(conflict.body.error.code, "IDEMPOTENCY_CONFLICT");
+  }
+  for (const body of [drinkBody("432", false, historyQuery), drinkBody("432", true, "水".repeat(1_366))]) {
+    const malformed = await env.record("/v1/drink-feedback/d6-invalid-query", owner, body);
+    assert.equal(malformed.status, 400);
+  }
   const restoreHost = process.env.DIANDI_TEST_D4_HOST === "1";
   if (restoreHost) await checkpoint("backup-old-host", aOld.reply);
   await checkpoint("stop-host");
@@ -228,6 +245,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await unchanged(bRecord, other);
 
   console.log("DIANDI-004 evidence " + JSON.stringify({
+    DIANDI006: { queryReplayPreserved: true, changedOrMissingQueryRejected: true, distractorSourceId: distractor.document.source_id },
     AC01: { eraseOperation, sourceId: sourceA, snapshotPurged: true, originalImportReplayed: true, originalReceiptPreserved: true },
     AC02: { revokeOperation, sourceId: bEvent.document.source_id, priorGrantRejected: true, distinctOwnerStillReadable: true },
     AC03: { eraseSession: aOld.reply.sessionId, revokeSession: bOld.reply.sessionId, durableScrubsChecked: true },

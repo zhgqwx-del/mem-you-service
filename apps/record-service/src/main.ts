@@ -9,7 +9,7 @@ import { transaction } from "../../../src/db.ts";
 import { createVerifier, currentScope } from "./auth.ts";
 import { connectRecordDatabase, verifyRecordDatabase } from "./db.ts";
 import { createRecordFeedback } from "./feedback.ts";
-import { historySigningKeySchema, serviceOrigin } from "./feedback-agent.ts";
+import { historyQuerySchema, historySigningKeySchema, serviceOrigin } from "./feedback-agent.ts";
 import { invalid, keySchema, notFound, parseKey, parseOperation, readJson, RecordError } from "./protocol.ts";
 import { readOperation, readRecord, submit } from "./records.ts";
 
@@ -22,7 +22,7 @@ const feedbackAgent = z.object({
   historySigningKey: historySigningKeySchema.optional(),
 }).strict();
 const drinkRequest = z.object({
-  amount: z.string(), occurred_at: z.string(), timezone: z.string(), requested: z.boolean(),
+  amount: z.string(), occurred_at: z.string(), timezone: z.string(), requested: z.boolean(), history_query: historyQuerySchema.optional(),
 }).strict();
 
 function json(response: ServerResponse, status: number, body: object) {
@@ -44,8 +44,8 @@ async function handle(database: Pool, verify: ReturnType<typeof createVerifier>,
       if (request.method === "POST") {
         const input = drinkRequest.safeParse(await readJson(request));
         if (!input.success) throw invalid();
-        const { requested, ...fields } = input.data;
-        json(response, 200, await feedback.submit(authorization!, key, { ...fields, kind: "confirmed_drink", unit: "ml" }, requested));
+        const { requested, history_query: historyQuery, ...fields } = input.data;
+        json(response, 200, await feedback.submit(authorization!, key, { ...fields, kind: "confirmed_drink", unit: "ml" }, requested, historyQuery));
         return;
       }
       if (request.method === "GET") {
@@ -105,7 +105,7 @@ if (import.meta.main) {
       throw new Error("Hydration history is only available for local development");
     }
     await verifyRecordDatabase(database);
-    if (agent) await database.query("SELECT 1 FROM record_feedback LIMIT 0");
+    if (agent) await database.query("SELECT history_query_hash FROM record_feedback LIMIT 0");
     if (agent?.historySigningKey) await database.query("SELECT record_id,tenant_id,owner_id,document FROM record_outbox LIMIT 0");
     const pool = database;
     let feedback: ReturnType<typeof createRecordFeedback> | undefined;

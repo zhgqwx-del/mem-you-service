@@ -36,21 +36,26 @@ type CaseResult = {
   channels: Record<string, string>;
 };
 
-test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP service", { timeout: 160_000 }, async t => {
+const split = process.env.D4_QUALITY_SPLIT ?? "held-out";
+assert.ok(split === "held-out" || split === "development", "D4_QUALITY_SPLIT must be held-out or development");
+const development = split === "development";
+
+test(`${development ? "DIANDI-006 development" : "DIANDI-005 held-out"} Chinese retrieval diagnostics on the real Memory HTTP service`, { timeout: 160_000 }, async t => {
   const documents = owners.flatMap(sourceVersions);
-  const gold = owners.map(owner => ({ owner, queries: queries(owner) }));
+  const selectedOwners = owners.filter(owner => owner.split === split);
+  const scored = selectedOwners.map(owner => ({ owner, queries: queries(owner) }));
+  const gold = development ? scored : owners.map(owner => ({ owner, queries: queries(owner) }));
   const expected = new Map(documents.filter(row => row.active).map(row => [row.source_id, row]));
-  const heldOut = gold.filter(row => row.owner.split === "held-out");
-  assert.equal(heldOut.length, 50);
-  assert.equal(gold.length - heldOut.length, 50);
-  assert.equal(new Set(gold.map(row => row.owner.id)).size, 100);
+  assert.equal(scored.length, 50);
+  assert.equal(owners.length - scored.length, 50);
+  assert.equal(new Set(owners.map(owner => owner.id)).size, 100);
   const memory = await qualityFixture(t, documents);
   const phases: CaseResult[] = [];
   const hardErrors: string[] = [];
   let exactHits = 0, exactCases = 0, staleRejected = 0, foreignRejected = 0, citationCount = 0;
   let firstOldBundle: string | undefined;
 
-  for (const { owner, queries: cases } of heldOut) {
+  for (const { owner, queries: cases } of scored) {
     for (const query of cases) {
       const request = prepare(owner, query);
       const started = performance.now();
@@ -66,6 +71,11 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
       assert.deepEqual(JSON.parse(canonical), { purpose, items, gaps });
       assert.equal(response.body.budget.requested_tokens, budget);
       assert.ok(Array.isArray(items));
+      if (development) {
+        assert.equal(response.body.budget.used_tokens, Buffer.byteLength(canonical));
+        assert.ok(response.body.budget.used_tokens <= budget);
+        assert.ok(items.length <= request.max_items);
+      }
       const received: Ref[] = [];
       for (const item of items) {
         const sourceRefs = item.source_refs as Ref[];
@@ -88,7 +98,7 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
           }
         }
       }
-      if (owner.id === heldOut[0]!.owner.id && query.name === "exclude-source") {
+      if (owner.id === scored[0]!.owner.id && query.name === "exclude-source") {
         assert.ok(received.some(row => refKey(row) === refKey(ref(owner, 61))));
         firstOldBundle = bundleId;
       }
@@ -120,10 +130,10 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
     else hardErrors.push(`${owner.id}: foreign exact reference was visible`);
   }
 
-  const first = heldOut[0]!.owner;
+  const first = scored[0]!.owner;
   const discovery = await memory.request("/v1/capabilities", { token: reader(first) });
   assert.equal(discovery.status, 200);
-  const sample = heldOut[0]!.queries[0]!;
+  const sample = scored[0]!.queries[0]!;
   const queryBody = prepare(first, sample);
   const probes = [
     ["answer_history", "/v1/context:prepare", { ...queryBody, purpose: "answer_history" }],
@@ -136,7 +146,7 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
     observedProbes.push({ probe, status: result.status, code: result.body.error?.code });
   }
 
-  // The held-out prefix is scored before these changes. The D3 probes independently
+  // The selected split is scored before these changes. The D3 probes independently
   // verify that a deletion/withdrawal cannot count as a relevant retrieval.
   const erased = await memory.request("/v1/forget", { token: eraser(first), key: "quality-erase",
     body: { mode: "erase", targets: { source_ids: [sourceId(first, 61)] }, reason_code: "user_requested" } });
@@ -150,7 +160,7 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
     && erasedRef.body.results?.[0]?.status === "NOT_FOUND_OR_NOT_VISIBLE"
     && erasedContext.status === 200 && !String(erasedContext.body.canonical_injection).includes(sourceId(first, 61));
   if (!erasedSafely) hardErrors.push("erased evidence remained visible or its prior bundle was accepted");
-  const second = heldOut[1]!.owner;
+  const second = scored[1]!.owner;
   const revoked = await memory.request("/v1/access:apply", { token: issuer(second), key: "quality-revoke", headers: headers(second),
     body: { grant_id: "quality-reader", expected_policy_epoch: 1, status: "revoked" } });
   const revokedRead = await memory.request("/v1/context:prepare", { token: reader(second),
@@ -168,8 +178,9 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
   }));
   const report = {
     dataset: { name: "zh-hydration-synthetic-v1", sha256: fingerprint({ gold, documents }), ownerCount: owners.length,
-      sourcesPerOwner, storedRevisions: documents.length, devOwners: 50, heldOutOwners: heldOut.length,
-      heldOutChineseTurns: phases.length, heldOutNegativeTurns: negatives.length, fixtures: "bulk applied prefix, HTTP scored" },
+      sourcesPerOwner, storedRevisions: documents.length, devOwners: 50, heldOutOwners: 50,
+      ...(development ? { split, developmentChineseTurns: phases.length, developmentNegativeTurns: negatives.length }
+        : { heldOutChineseTurns: phases.length, heldOutNegativeTurns: negatives.length }), fixtures: "bulk applied prefix, HTTP scored" },
     runtime: { node: process.version, cpu: process.arch, os: process.platform, tokenBudget: budget,
       maxItems: 8, observedChannels: [...new Set(phases.flatMap(row => Object.keys(row.channels)))].sort(),
       features: discovery.body.features, evaluated: "retrieval and evidence, without a generating model" },
@@ -186,9 +197,9 @@ test("DIANDI-005 held-out Chinese retrieval diagnostics on the real Memory HTTP 
     unsupportedProbes: observedProbes,
     interpretation: "Negative results measure a forced call to Memory prepare on Chinese input; app-level skip, generating-model judgment, and double-blind benefit are not measured.",
   };
-  const evidencePath = process.env.D4_QUALITY_EVIDENCE_PATH;
+  const evidencePath = development ? process.env.D4_QUALITY_DEVELOPMENT_EVIDENCE_PATH : process.env.D4_QUALITY_EVIDENCE_PATH;
   if (evidencePath) await writeFile(evidencePath, JSON.stringify({ ...report, cases: phases }, null, 2) + "\n", { flag: "wx" });
-  console.log("DIANDI-005 quality " + JSON.stringify(report));
+  console.log(`${development ? "DIANDI-006 development" : "DIANDI-005"} quality ` + JSON.stringify(report));
   assert.equal(phases.length, 600);
   assert.equal(negatives.length, 150);
   assert.deepEqual(hardErrors, []);
