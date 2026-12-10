@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import test from "node:test";
 import { environment, eventually } from "./fixture.ts";
+import { startRecordH5 } from "./h5-fixture.ts";
 import { alice, bob, drink } from "./issuer.ts";
 
 type Reply = { sessionId: string; turnId: string; marker: string; ownerId: string };
@@ -12,7 +13,7 @@ type ProductResult = {
   feedback: { status: string; sessionId?: string; turnId?: string; text?: string };
 };
 
-async function checkpoint(kind: string, fields?: { value: string } | Reply) {
+async function checkpoint(kind: string, fields?: { value: string } | Reply | { sourceId: string; sourceGroupId: string; scope: string }) {
   assert.ok(process.send, "Run the D3 integration from the adjacent Agent worktree");
   const ack = once(process, "message", { signal: AbortSignal.timeout(20_000) });
   process.send({ kind, ...fields });
@@ -30,22 +31,64 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await env.startWorker();
   const owner = env.tokens.a;
   const other = env.tokens.b;
+  const h5Options = { baseUrl, serviceApiKey, id, version, productUrl: env.productUrl };
+  const h5 = process.env.DIANDI_TEST_D7_H5 === "1" ? {
+    a: await startRecordH5(t, { ...h5Options, ownerId: alice.owner_id, productToken: owner }),
+    b: await startRecordH5(t, { ...h5Options, ownerId: bob.owner_id, productToken: other }),
+  } : undefined;
+  const operationKeys = new Map<string, string>();
+  function operationKey(label: string) {
+    if (!h5) return label;
+    let key = operationKeys.get(label);
+    if (key === undefined) {
+      key = randomUUID();
+      operationKeys.set(label, key);
+    }
+    return key;
+  }
 
-  const drinkBody = (amount: string, requested: boolean, historyQuery?: string) => ({
-    amount, requested, occurred_at: drink.occurred_at, timezone: drink.timezone,
+  const drinkBody = (amount: string, requested: boolean, historyQuery?: string, occurredAt = drink.occurred_at) => ({
+    amount, requested, occurred_at: occurredAt, timezone: drink.timezone,
     ...(historyQuery === undefined ? {} : { history_query: historyQuery }),
   });
 
-  async function result(key: string, productToken: string, amount?: string, requested = true, historyQuery?: string): Promise<ProductResult> {
-    const body = amount === undefined ? undefined : drinkBody(amount, requested, historyQuery);
-    const response = await env.record("/v1/drink-feedback/" + key, productToken, body);
-    assert.equal(response.status, 200, `RecordService request ${key}`);
+  async function result(label: string, productToken: string, amount?: string, requested = true,
+    historyQuery?: string, occurredAt?: string): Promise<ProductResult> {
+    const key = operationKey(label);
+    const body = amount === undefined ? undefined : drinkBody(amount, requested, historyQuery, occurredAt);
+    const proxy = productToken === owner ? h5?.a : h5?.b;
+    const browser = await proxy?.browser();
+    const visible = proxy && browser ? await proxy.result(await browser.call(body ? "POST" : "GET", key, body)) : undefined;
+    // The protected product read supplies the session and turn IDs to the lifecycle fixture.
+    const response = await env.record("/v1/drink-feedback/" + key, productToken, browser ? undefined : body);
+    assert.equal(response.status, 200, `RecordService request ${label}`);
     assert.equal(response.body.receipt.status, "committed");
-    return response.body as ProductResult;
+    const product = response.body as ProductResult;
+    if (visible) {
+      const { status, operation_id, record_id, record_version } = product.receipt;
+      assert.deepEqual(visible.receipt, { status, operation_id, record_id, record_version });
+      assert.deepEqual(visible.record, { amount: product.record.amount, unit: "ml" });
+      if (visible.feedback.status !== product.feedback.status) {
+        // A turn may finish between the browser response and the fixture's protected read.
+        assert.deepEqual(visible.feedback, { status: "pending" });
+        assert.ok(product.feedback.status === "completed" || product.feedback.status === "failed");
+        const { text: _completedText, ...feedback } = product.feedback;
+        return { ...product, feedback: { ...feedback, status: "pending" } };
+      }
+      assert.deepEqual(visible.feedback, product.feedback.status === "completed"
+        ? { status: "completed", text: product.feedback.text } : { status: product.feedback.status });
+    }
+    return product;
   }
 
-  async function feedback(key: string, productToken: string, ownerId: string, amount: string, marker: string, historyQuery?: string) {
-    const submitted = await result(key, productToken, amount, true, historyQuery);
+  async function feedback(key: string, productToken: string, ownerId: string, amount: string, marker: string,
+    historyQuery?: string, occurredAt?: string) {
+    const holdPrepare = Boolean(h5 && historyQuery);
+    if (holdPrepare) await checkpoint("hold-h5-prepare");
+    const [submitted, current] = await Promise.all([
+      result(key, productToken, amount, true, historyQuery, occurredAt),
+      holdPrepare ? releaseWhenMirrored(key, ownerId) : undefined,
+    ]);
     const completed = await eventually(async () => {
       const current = await result(key, productToken);
       return current.feedback.status === "completed" ? current : undefined;
@@ -55,7 +98,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
     const { sessionId, turnId } = completed.feedback;
     assert.ok(sessionId && turnId);
     await checkpoint("owner-session", { value: sessionId });
-    return { completed, reply: { sessionId, turnId, marker, ownerId } };
+    return { completed, reply: { sessionId, turnId, marker, ownerId }, current };
   }
 
   async function applied(original: ProductResult) {
@@ -65,6 +108,22 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
       const event = rows[0];
       return event.applied_at && event;
     });
+  }
+
+  async function releaseWhenMirrored(label: string, ownerId: string) {
+    // Keep the real prepare call waiting until the current source can compete for retrieval.
+    const current = await eventually(async () => {
+      const { rows } = await env.productAudit.query(`SELECT o.document->>'source_id' AS "sourceId",
+          o.document->>'source_group_id' AS "sourceGroupId"
+        FROM record_feedback f JOIN record_receipts r USING (operation_id)
+        JOIN record_outbox o ON o.record_id=r.record_id
+        WHERE f.client_operation_id=$1 AND f.tenant_id=$2 AND f.owner_id=$3 AND o.applied_at IS NOT NULL`,
+      [operationKey(label), alice.tenant_id, ownerId]);
+      assert.ok(rows.length <= 1);
+      return rows[0] as { sourceId: string; sourceGroupId: string } | undefined;
+    }, 1_700);
+    await checkpoint("release-h5-prepare", { ...current, scope: ownerId });
+    return current;
   }
 
   async function unchanged(original: ProductResult, productToken: string) {
@@ -123,18 +182,39 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   const aEvent = await applied(aRecord);
   const sourceA = aEvent.document.source_id;
   assert.deepEqual(await memoryAmount(sourceA, aEvent.memory_operation_id, "631"), { revisions: 1, inbox: 1 });
-  const distractor = await applied(await result("d6-distractor-a", owner, "832", false));
+  const otherDay = "2026-11-26T14:30:00-08:00";
+  const distractor = await applied(await result("d6-distractor-a", owner, "832", false, undefined, h5 ? otherDay : undefined));
+  let foreign: { document: { source_id: string } } | undefined;
+  if (h5) {
+    foreign = await applied(await result("d7-distractor-b", other, "631", false, undefined, otherDay));
+    assert.equal(aRecord.feedback.status, "skipped");
+    assert.deepEqual(await result("d3-record-a", owner), aRecord);
+    const [mine, theirs] = await Promise.all([h5.a.browser(), h5.b.browser()]);
+    assert.notEqual(mine.recordScope, theirs.recordScope);
+    const forbiddenRead = await theirs.call("GET", operationKey("d3-record-a"));
+    assert.equal(forbiddenRead.status, 404);
+    assert.ok(!(await forbiddenRead.text()).includes(aRecord.receipt.record_id));
+    await checkpoint("h5-saved-only");
+  }
   const historyQuery = "找一下之前 0.631 升的饮水记录";
-  const aOld = await feedback("d3-before-erase", owner, alice.owner_id, "432", "diandi004-a-before-erase", historyQuery);
-  assert.deepEqual(await result("d3-before-erase", owner, "432", true, historyQuery), aOld.completed);
+  const aAmount = h5 ? "631" : "432";
+  const sameDayLater = h5 ? "2026-11-24T17:30:00-08:00" : undefined;
+  const aOld = await feedback("d3-before-erase", owner, alice.owner_id, aAmount, "diandi004-a-before-erase", historyQuery, sameDayLater);
+  assert.deepEqual(await result("d3-before-erase", owner, aAmount, true, historyQuery, sameDayLater), aOld.completed);
+  const browser = await h5?.a.browser();
   for (const query of ["找一下之前 0.832 升的饮水记录", undefined]) {
-    const conflict = await env.record("/v1/drink-feedback/d3-before-erase", owner, drinkBody("432", true, query));
+    const key = operationKey("d3-before-erase");
+    const body = drinkBody(aAmount, true, query, sameDayLater);
+    const conflict = browser ? await browser.call("POST", key, body) : await env.record("/v1/drink-feedback/" + key, owner, body);
     assert.equal(conflict.status, 409);
-    assert.equal(conflict.body.error.code, "IDEMPOTENCY_CONFLICT");
+    if (conflict instanceof Response) assert.deepEqual(await conflict.json(), { error: "record_request_rejected" });
+    else assert.equal(conflict.body.error.code, "IDEMPOTENCY_CONFLICT");
   }
   for (const body of [drinkBody("432", false, historyQuery), drinkBody("432", true, "水".repeat(1_366))]) {
-    const malformed = await env.record("/v1/drink-feedback/d6-invalid-query", owner, body);
+    const key = operationKey("d6-invalid-query");
+    const malformed = browser ? await browser.call("POST", key, body) : await env.record("/v1/drink-feedback/" + key, owner, body);
     assert.equal(malformed.status, 400);
+    if (malformed instanceof Response) await malformed.body?.cancel();
   }
   const restoreHost = process.env.DIANDI_TEST_D4_HOST === "1";
   if (restoreHost) await checkpoint("backup-old-host", aOld.reply);
@@ -213,7 +293,8 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
 
   const bRecord = await result("d3-record-b", other, "752", false);
   const bEvent = await applied(bRecord);
-  const bOld = await feedback("d3-before-revoke", other, bob.owner_id, "514", "diandi004-b-before-revoke");
+  const dateQuery = h5 ? "找出 2026年11月24日的饮水记录" : undefined;
+  const bOld = await feedback("d3-before-revoke", other, bob.owner_id, "514", "diandi004-b-before-revoke", dateQuery, sameDayLater);
   await checkpoint("stop-host");
   const grantId = createHash("sha256").update(env.memoryTokens.readB).digest("hex").slice(0, 16);
   const revokeBody = { grant_id: grantId, expected_policy_epoch: 1, status: "revoked" };
@@ -236,7 +317,7 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await acknowledged(revokeOperation, controls.b.erase);
   await checkpoint("verify-cleaned", bOld.reply);
   assert.equal((await noOldFeedback(bOld.completed, "d3-before-revoke", other, bOld.reply)).feedback.status, "failed");
-  const deniedReplay = await result("d3-before-revoke", other, "514");
+  const deniedReplay = await result("d3-before-revoke", other, "514", true, dateQuery, sameDayLater);
   assert.deepEqual(deniedReplay.receipt, bOld.completed.receipt);
   assert.notEqual(deniedReplay.feedback.status, "completed");
   assert.deepEqual(await result("d3-after-erase", owner), aAfter.completed);
@@ -244,8 +325,14 @@ test("DIANDI-004 memory-only erase and independent revoke lifecycle through real
   await unchanged(aRecord, owner);
   await unchanged(bRecord, other);
 
+  if (h5) assert.ok(foreign && aOld.current && bOld.current);
   console.log("DIANDI-004 evidence " + JSON.stringify({
     DIANDI006: { queryReplayPreserved: true, changedOrMissingQueryRejected: true, distractorSourceId: distractor.document.source_id },
+    ...(h5 && foreign && aOld.current && bOld.current ? { DIANDI007: {
+      unitSourceId: sourceA, dateSourceId: bEvent.document.source_id, foreignSourceId: foreign.document.source_id,
+      currentUnitSourceId: aOld.current.sourceId, currentDateSourceId: bOld.current.sourceId,
+      currentInputExclusionVerified: true, oldFeedbackHiddenAfterErase: true, oldFeedbackHiddenAfterRevoke: true,
+    } } : {}),
     AC01: { eraseOperation, sourceId: sourceA, snapshotPurged: true, originalImportReplayed: true, originalReceiptPreserved: true },
     AC02: { revokeOperation, sourceId: bEvent.document.source_id, priorGrantRejected: true, distinctOwnerStillReadable: true },
     AC03: { eraseSession: aOld.reply.sessionId, revokeSession: bOld.reply.sessionId, durableScrubsChecked: true },
