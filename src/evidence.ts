@@ -2,7 +2,9 @@ import { setTimeout as delay } from "node:timers/promises";
 import type { Pool, PoolClient } from "pg";
 import { authorize, canSee, scopeValues, type Credential, type Descriptor, type Grant } from "./auth.ts";
 import { transaction } from "./db.ts";
-import { ApiError, missing, type EvidenceRequest } from "./protocol.ts";
+import type { LifecycleAdmission } from "./lifecycle-admission.ts";
+import { ApiError, missing, NATIVE_CHAT_DOMAIN, type EvidenceRequest, type ReadAfter } from "./protocol.ts";
+import { readRetrievalGeneration, type RetrievalIndexGate } from "./retrieval-index.ts";
 import type { StoredSource } from "./sources.ts";
 
 type Current = Descriptor & { head_version: string; document: StoredSource };
@@ -12,14 +14,14 @@ async function visibleSource(client: PoolClient, grant: Grant, sourceId: string)
     `SELECT s.entity_id,s.domains,s.head_version,b.stream_id,r.document FROM sources s
       JOIN source_revisions r ON r.tenant_id=s.tenant_id AND r.owner_id=s.owner_id AND r.source_id=s.source_id AND r.version=s.head_version
       LEFT JOIN external_bindings b ON b.tenant_id=s.tenant_id AND b.owner_id=s.owner_id AND b.source_id=s.source_id
-      WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.source_id=$3`,
-    [...scopeValues(grant), sourceId],
+      WHERE s.tenant_id=$1 AND s.owner_id=$2 AND s.source_id=$3 AND NOT ($4 = ANY(s.domains)) AND NOT EXISTS (
+        SELECT 1 FROM lifecycle_erased_sources d WHERE (d.tenant_id,d.owner_id,d.source_id)=(s.tenant_id,s.owner_id,s.source_id))`,
+    [...scopeValues(grant), sourceId, NATIVE_CHAT_DOMAIN],
   )).rows[0];
   return row && canSee(grant, row) ? row : undefined;
 }
 
-async function ready(client: PoolClient, grant: Grant, request: EvidenceRequest): Promise<boolean> {
-  const after = request.read_after;
+export async function readReady(client: PoolClient, grant: Grant, after: ReadAfter | undefined): Promise<boolean> {
   if (!after) return true;
   if (after.write_token) {
     const receipt = (await client.query<Descriptor & { expired: boolean; grant_id: string }>(
@@ -71,8 +73,9 @@ async function project(client: PoolClient, grant: Grant, request: EvidenceReques
       results.push({ ref, status: "PROJECTION_NOT_ALLOWED" });
       continue;
     }
+    const { data } = structured;
     const content = request.projection === "structured" ? { structured }
-      : { text: `${structured.data.value} ml (${structured.data.beverage_kind})` };
+      : { text: "beverage_kind" in data ? `${data.value} ml (${data.beverage_kind})` : `${data.value} kg` };
     results.push({
       ref: { kind: "source", id: ref.id, version }, status: "ok", content,
       authority_kind: current.document.authority_kind, truncated: false,
@@ -83,18 +86,33 @@ async function project(client: PoolClient, grant: Grant, request: EvidenceReques
   return { results, tracking_status: "uncontrolled", freshness: { read_after_satisfied: true } };
 }
 
-export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest) {
+export async function readEvidence(database: Pool, auth: Credential, request: EvidenceRequest, lifecycle?: LifecycleAdmission,
+  retrievalIndex?: RetrievalIndexGate) {
   const deadline = performance.now() + request.deadline_ms;
-  do {
-    const result = await transaction(database, async (client) => {
+  const timeout = () => new ApiError(504, "FRESHNESS_TIMEOUT", "The requested source state did not become available before the deadline.", true);
+  const observe = async () => {
+    if (performance.now() >= deadline) throw timeout();
+    return transaction(database, async (client) => {
       const grant = await authorize(client, auth, "evidence.read");
-      if (!(await ready(client, grant, request))) return undefined;
-      return project(client, grant, request);
+      if (lifecycle?.journal && grant.actions.includes("consumer.manage")) {
+        throw new ApiError(409, "CONSUMER_CONTEXT_REQUIRED", "Use the registered context for this reader.");
+      }
+      if (!(await readReady(client, grant, request.read_after))) return undefined;
+      const evidence = await project(client, grant, request);
+      // A restored known source can carry a pre-correction version until the external stream and generation are verified.
+      if (retrievalIndex?.recoveryCheckpoint && (retrievalIndex.required || retrievalIndex.expectedGeneration)
+        && evidence.results.some(result => result.status !== "NOT_FOUND_OR_NOT_VISIBLE")) {
+        await readRetrievalGeneration(client, retrievalIndex);
+      }
+      return evidence;
     }, true);
+  };
+  do {
+    const result = await (lifecycle ? lifecycle.run(observe) : observe());
     if (result) return result;
     const remaining = deadline - performance.now();
     if (remaining <= 0) break;
     await delay(Math.min(remaining, 20));
   } while (performance.now() < deadline);
-  throw new ApiError(504, "FRESHNESS_TIMEOUT", "The requested source state did not become available before the deadline.", true);
+  throw timeout();
 }

@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -52,12 +52,12 @@ export function source(id = "input-1", group = "group-1", amount = "300") {
 
 async function seed(database: ReturnType<typeof connectDatabase>) {
   const credentials = [
-    { token: adapter, caller: "trusted_adapter", actions: ["source.write", "operation.read", "evidence.read"] },
+    { token: adapter, caller: "trusted_adapter", actions: ["source.write", "operation.read", "evidence.read", "memory.write", "memory.revise"] },
     { token: secondAdapter, caller: "trusted_adapter", actions: ["source.write", "operation.read", "evidence.read"] },
     { token: importer, caller: "trusted_importer", actions: ["source.write", "operation.read"], importStream: true },
-    { token: reader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "service.discover"], importStream: true },
-    { token: otherReader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read"], other: true },
-    { token: narrow, caller: "trusted_adapter", actions: ["operation.read", "evidence.read"], domain: "food" },
+    { token: reader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "context.read", "service.discover"], importStream: true },
+    { token: otherReader, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "context.read", "memory.revise"], other: true },
+    { token: narrow, caller: "trusted_adapter", actions: ["operation.read", "evidence.read", "context.read"], domain: "food" },
     { token: model, caller: "model_tool", actions: ["source.write"] },
     { token: revoked, caller: "trusted_adapter", actions: ["source.write"], revoked: true },
   ];
@@ -90,11 +90,13 @@ export function translate(event: RecordEvent, refs?: Array<{ source_id: string; 
   return request;
 }
 
-export async function environment(t: TestContext) {
+export async function environment(t: TestContext, options: { lifecycle?: boolean } = {}) {
   const url = process.env.MEMORY_TEST_DATABASE_URL;
   assert.ok(url, "Set MEMORY_TEST_DATABASE_URL to an isolated PostgreSQL 17 database");
   const schema = "d1_" + randomUUID().replace(/-/g, "");
   const path = mkdtempSync(join(tmpdir(), "memory-d1-"));
+  const ledger = options.lifecycle ? join(path, "lifecycle-control") : undefined;
+  if (ledger) mkdirSync(ledger, { mode: 0o700 });
   const database = connectDatabase(url, schema);
   const servers: Array<{ stop(): Promise<void> }> = [];
   let records: ProductFixture | undefined;
@@ -129,9 +131,14 @@ export async function environment(t: TestContext) {
     return { receipts, events: records.listOutbox().map(({ event }) => event), records };
   }
 
-  async function start(options: { fault?: string; interval?: number } = {}) {
+  async function start(options: { fault?: string; interval?: number; withoutLedger?: boolean; enableNativeChat?: boolean;
+    enableNativeChatDerivation?: boolean; enableRetrievalIndex?: boolean } = {}) {
     const child = spawn(process.execPath, [fileURLToPath(new URL("./server-child.ts", import.meta.url))], {
       env: { ...process.env, MEMORY_DATABASE_URL: url, MEMORY_DB_SCHEMA: schema,
+        MEMORY_CONTROL_LEDGER_DIR: options.withoutLedger ? undefined : ledger,
+        MEMORY_ENABLE_RETRIEVAL_INDEX: options.enableRetrievalIndex ? "1" : undefined,
+        MEMORY_ENABLE_NATIVE_CHAT: options.enableNativeChat ? "1" : undefined,
+        MEMORY_ENABLE_NATIVE_CHAT_DERIVATION: options.enableNativeChatDerivation ? "1" : undefined,
         MEMORY_FIXTURE_FAULT: options.fault ?? "", MEMORY_FIXTURE_INTERVAL: String(options.interval ?? 15) },
       stdio: ["ignore", "ignore", "pipe", "ipc"],
     });
@@ -140,8 +147,14 @@ export async function environment(t: TestContext) {
     const exited = new Promise<{ code: number | null; signal: NodeJS.Signals | null }>(
       (done) => child.once("close", (code, signal) => done({ code, signal })),
     );
-    const ready = new Promise<string>((done, reject) => {
-      child.once("message", (message) => done(String(message)));
+    const ready = new Promise<{ url: string; apiPid?: number; workerPid?: number }>((done, reject) => {
+      child.once("message", (message) => {
+        if (typeof message === "string") done({ url: message });
+        else if (message && typeof message === "object" && "url" in message && "apiPid" in message && "workerPid" in message
+          && typeof message.url === "string" && typeof message.apiPid === "number" && typeof message.workerPid === "number") {
+          done({ url: message.url, apiPid: message.apiPid, workerPid: message.workerPid });
+        } else reject(new Error("Invalid Memory test readiness message"));
+      });
       child.once("error", reject);
       child.once("close", () => reject(new Error("Memory exited before startup: " + stderr)));
     });
@@ -151,9 +164,10 @@ export async function environment(t: TestContext) {
       try { await exited; } finally { clearTimeout(timer); }
     };
     servers.push({ stop });
-    const origin = await ready;
-    async function request(route: string, options: { token?: string | null; key?: string; body?: unknown; epoch?: string; raw?: string } = {}) {
-      const headers: Record<string, string> = {};
+    const { url: origin, apiPid, workerPid } = await ready;
+    async function request(route: string, options: { token?: string | null; key?: string; body?: unknown; epoch?: string; raw?: string;
+      headers?: Record<string, string> } = {}) {
+      const headers: Record<string, string> = { ...options.headers };
       const token = options.token === undefined ? reader : options.token;
       if (token) headers.authorization = "Bearer " + token;
       if (options.key) headers["Idempotency-Key"] = options.key;
@@ -172,7 +186,7 @@ export async function environment(t: TestContext) {
     const get = (operation: string, token = reader) => request("/v1/operations/" + operation, { token });
     const evidence = (refs: Array<{kind: "source"; id: string; version?: number}>, options: object = {}, token = reader) =>
       request("/v1/evidence:batchGet", { token, body: { refs, projection: "structured", ...options } });
-    return { origin, request, put, get, evidence, exited, stop };
+    return { origin, apiPid, workerPid, request, put, get, evidence, exited, stop };
   }
 
   async function count(table: "operations" | "source_revisions" | "inbox") {
@@ -182,7 +196,7 @@ export async function environment(t: TestContext) {
     const { applied_through_seq, health } = (await database.query("SELECT applied_through_seq,health FROM external_streams")).rows[0];
     return { seq: Number(applied_through_seq), health };
   }
-  return { start, product, database, count, water };
+  return { start, product, database, count, water, ledger };
 }
 
 export async function until<T>(read: () => Promise<T>, predicate: (value: T) => boolean) {

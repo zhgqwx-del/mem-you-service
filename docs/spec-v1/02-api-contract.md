@@ -154,6 +154,8 @@ capabilities只列实际启用feature；未列能力视为false，调用已定�
 
 context/search/facts响应必填coverage.time_basis（occurred/recorded_at）、coverage.snapshot_at（timestamp）、coverage.resolved_time_range（请求未筛时间时null，否则完整from/to）。所有缺省时间边界按该snapshot_at一次解析，cursor后续页沿用，不能每页向前滚动。memory的recorded_at按01：取当前revision全部required来源的recorded_at最小值，无来源的agent_note取真实session lineage接收时刻；不是known_from或抽取/摘要生成时间。
 
+本机饮水 `context:prepare` 可从 `current_input.text` 识别单个明确日历日，按 `time_basis` 与每条来源对应的时区匹配。发生时间以来源的 IANA 时区、原有时间精度及区间边界为准。自然语言的日历日没有统一的请求时区或 `time_range`，响应的 `resolved_time_range` 保持 `null`。
+
 这些字段回显的是检索窗口，不放宽grant：授权时间始终按事实发生/有效时间检查，不能通过time_basis=recorded_at读到授权窗外的旧事实。source/memory引用必须包含各自版本；原文仅在源和grant允许的投影中返回。响应的diagnostics不得夹带被过滤候选、隐藏原文或跨域计数。
 
 ### 2.6 所有记忆正文读取的用途与失效追踪
@@ -215,6 +217,8 @@ policy_suppressed仍核最小外部版本/hash与受信关联，执行下段及0
 
 聊天origin唯一键不含run/pipeline/revision。相同origin已绑定其他source/group时409 ORIGIN_ALREADY_BOUND；details只在当前权限允许时给canonical source_id/source_group_id/source_version/binding_state，预约未落源时source_version=null且binding_state=reserved。客户端复用该计划，不新建另一组。旧origin_revision返回409 STALE_ORIGIN_REVISION，同原修订异指纹409 ORIGIN_REVISION_CONFLICT；不可变适配器检测同ID原文改变409 SOURCE_MUTATION_UNSUPPORTED并阻断当前使用。服务核会话级origin_scope_gate，已删除会话的未知迟到item也拒收；ordinary sync不得解除此门禁。
 
+本机原生来源实验使用单独的 `conversation.input` 域，在显式启用并完成来源注册后接受不可变聊天项。请求必须带 `X-Diandi-Expected-Tenant` 和 `X-Diandi-Expected-Owner`。默认关闭，原文只供隔离测试库的运维夹具核对。完整的原生会话生命周期验收仍按 04 执行。 [实验接入与验证范围](../../changes/012-native-chat-source-binding/design.md)
+
 补采连接的注册写入策略固定为`create_only_chat_ingest`，这是服务端连接权限，不是请求可写字段：只允许user_input＋sync、expected_source_version=0及已核对的接入后source plan。登记此策略的调用者请求替换现有source时返回403 SOURCE_WRITE_POLICY_DENIED。未绑定origin的首次创建、或reserved计划的首次物化，与来源首revision同事务完成；已有materialized来源只读核对原修订/指纹和当前门禁后复用，不更改正文、主体、确认状态或其他输入metadata。VERSION_CONFLICT/ORIGIN_ALREADY_BOUND后仅解析canonical身份并复用有权回执，不把latest source_version填入旧payload重试；已撤回/擦除/隔离不算可用already_present。普通用户更正与可信metadata修订使用独立授权及CAS。history worker的already_present是任务逐项结果，不新增一个绕过sources合同的公开upsert模式，详见06§3.1.1。
 
 conversation门禁只约束原聊天user_input lineage及依赖。独立有效external_record晚到时仍正常应用其有序事件；若附带input_origin_binding已被聊天删除阻断，仅保存blocked关联及原断言门禁，不物化原话、不整组erase业务证据，也不因这一阻断毒化业务流。真正的身份计划冲突仍隔离对账，不借此静默改绑。
@@ -265,6 +269,26 @@ conversation门禁只约束原聊天user_input lineage及依赖。独立有效ex
 | 断档/恢复 | 控制流失联或当前位置不可核对则相关scope不可用于记忆读取/发布，先补控制再恢复。旧备份恢复先重放最新scope gate；普通live重送、history run及换connector不能解除删除/撤权。重新授权须独立受控核验，deleted终态不恢复原聊天身份 |
 
 这条上游生命周期通路与Memory向Agent发changes的消费者清理是两个方向，分别持久checkpoint。B16的一致性保证起点仍是Memory控制applied或宿主已立fence，不宣称产品删除与Memory跨库原子完成。
+
+#### DIANDI-012 本机原生聊天接入
+
+隔离实验启用 `MEMORY_ENABLE_NATIVE_CHAT=1` 时同时配置独立的 `MEMORY_CONTROL_LEDGER_DIR`。以下 POST 入口均要求可信调用者、`X-Diandi-Expected-Tenant` 和 `X-Diandi-Expected-Owner`。
+
+| 入口 | 权限与行为 |
+|---|---|
+| `/v1/native-chat:control` | 有注册来源的独立 `native_chat.control` 凭据。请求为上表事件字段，`Idempotency-Key` 等于 `control_event_id`。本机撤权占代次 1、原会话删除占代次 2，可直接删除。相同事件复用原控制回执，变更同一事件或以新事件提交过期代次返回 409 |
+| `/v1/native-chat:check` | 有注册来源的 `source.write` 凭据提交 `source_system_id`、`conversation_id`。回 `status=active/suppressed`，宿主只在 active 时提交正文。写入事务在幂等重放之前复查同一门禁，命中返回 `410 SOURCE_TOMBSTONED` |
+| `/v1/native-chat:deleted` | 独立控制凭据提交 `source_system_id` 和可选 `after_conversation_id`。最多返回 100 个 `conversation_ids`，有后续页时返回 `next_after_conversation_id`。宿主恢复时用此列表重新应用权威会话删除 |
+
+#### DIANDI-013 本机显式声明派生
+
+派生默认关闭。本机命令行同时启用 `MEMORY_ENABLE_NATIVE_CHAT=1`、`MEMORY_ENABLE_NATIVE_CHAT_DERIVATION=1`，并配置独立生命周期和原生恢复日志时，才对新写入的显式声明排队。示例如 `记住 偏好 reply-style：简洁`、`更正 偏好 reply-style v1：详细`。识别陈述、偏好、约束和待办，值限单行及 160 UTF-8 字节。只读取已经持久化的本人原生用户消息。队列随原来源事务提交，后台在本人范围内检查当前写入授权、策略代次和源现行性，再以槽位及预期版本应用。旧版本的投影正文清空，原新来源引用仍分别对应各自版本。旧来源重投不会再排队。
+
+本机单库恢复通过独立控制与原生恢复 checkpoint 固定要核对的记录。恢复中普通读写返回 503。持有原注册 source writer、显式主体头和 `X-Diandi-Recovery-Checkpoint` 的环回适配器调用 `POST /v1/native-chat:recovery-next`，传入 `source_system_id`，获取本人原下一笔 `source_id`、`conversation_id`、`item_id` 或无内容状态 `waiting`、`done`。随后带相同证明在 `/v1/sources:upsert` 重投原请求及幂等键。Memory 校验授权、原有顺序和派生，删除或撤权优先抑制输入。 [本机操作](../../changes/015-native-chat-recovery/recovery.md)
+
+`POST /v1/native-chat:evidence` 需要独立注册的 `evidence.read` 凭据和显式租户、本人请求头。请求字段为 `source_system_id`、`conversation_id`、`slot` 和 `version`。成功只返回精确 memory 引用、声明种类、`conversation.native-declaration` 结构化投影和来源 ID/版本引用。授权范围内的旧版返回 `409 STALE_REFERENCE`，删除、撤权和不可见返回 `404 NOT_FOUND_OR_NOT_VISIBLE`。本机原聊天正文的普通证据批查和上下文仍保持隔离。
+
+本机已接收的原文副本按会话移除，保留来源身份和无正文的控制回执。撤权保存 `retracted`，删除保存 `deleted`。首版全功能原生召回和消费副本协议继续按上表验收。 [实验计划](../../changes/013-native-chat-control/test-plan.md)
 
 ## 4 追加记忆：`POST /v1/memories:remember`
 
@@ -377,6 +401,8 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 
 ## 6 上下文准备：`POST /v1/context:prepare`
 
+本机受管检索模式在 `coverage.index_generation` 回传当前代。饮水词法与向量读取使用同一份投影，向量只处理相同词法分数的已入选来源。重建未发布、代证明不匹配或当前授权范围内的词法投影缺失时，返回 `503 PLANNED_CHANNEL_UNAVAILABLE`，不交付上下文正文。旧代 bundle 进入失效流程。精确来源取证继续按权威版本和授权判定。 [本机重建](../../changes/016-retrieval-index-rebuild/rebuild.md)
+
 权限：`context.read`。full adapter在需要模型理解或历史的首个模型请求前确定性调用；已确认且不依赖历史的picker/纯产品指标路径可持久记录deterministic_no_history跳过检索（见03）。模型补查可以调用，但不因提供工具而保证首轮预取。此端点要求 `Idempotency-Key`。`current_input` 是线索，不自动成为存储来源，也不能作为证明自身的历史证据。prepare时登记consumer与bundle依赖；full宿主首次注入前还必须validate并原子确认绑定，防准备和注入之间已撤权。
 
 | 字段 | 类型 | 必填/默认/上限 |
@@ -388,6 +414,7 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 | `about_entity_id` | ID | 必填 |
 | `current_input` | `{text?:string,source_id?:ID,source_group_id?:ID}` | 必填且text/source_id至少一项；text≤4KiB。提供的source/group默认及强制从历史候选排除；模型不能取消排除 |
 | `domains` | Domain[] | 可选，显式筛选最多8；缺省作用于grant允许且本purpose相关的全部注册域（可超过8），不能静默只取前8；显式空数组非法 |
+| `reference_source` | `{source_id:ID,source_version:Version}` | 本机体重回顾的可选精确来源选择器，仅供已登记 consumer 的可信适配器使用，受当前授权及输入排除约束 |
 | `time_range` | TimeRange | 可选；仅约束历史候选，不推断缺测日期 |
 | `time_basis` | enum `occurred` / `recorded_at` | 默认occurred；occurred按发生区间重叠，未知时间排除并返回gap；recorded_at按01定义的接收/记录时间，不代表发生时间 |
 | `read_after` | ReadAfter | 可选，见2.4；宿主有pending外部mutation时必须设置或停止受影响读 |
@@ -398,6 +425,10 @@ correction/state_change在同一事务核对旧、新全部支持slot及schema�
 | `degrade_policy` | enum `allow_safe_partial` / `require_planned_channels` | 默认allow_safe_partial；允许缺通道不允许旧版本、撤权或未满足read_after |
 
 计划通道由服务的固定查询策略按已发布release manifest、purpose及当前授权范围确定，不能由模型临时要求增加/移除以绕过严格模式。wire通道名称闭枚举为 `recent / lexical / vector / structured / profile_open_items`；未获权限或对当前purpose不适用的通道不进入计划，也不出现在missing_channels。
+
+本机饮水切片使用 `current_input.text` 中的明确历史线索选择 `lexical` 或 `structured`。词法查询匹配已有来源文本，明确量值与来源的正式毫升字段比较，指定日匹配本地日历日。排序前始终执行授权、来源现行状态及当前输入排除。匹配的来源仍按既有证据投影交付。符合条件的指定证据不存在时返回空结果，普通饮水反馈可继续使用 `recent`。明确退出本次历史使用的请求可以返回空结果，授权和一致性检查仍先执行。
+
+本机体重切片的域与 schema 同为 `health.weight`，正式导入的结构化字段为 `value`、`unit=kg` 和 `measurement_method`。有序更正沿用同一个来源、来源组及外部记录标识，版本变化后原 bundle 失效。授权回顾要求通过 `local_weight_lifecycle` 登记消费方，并可通过 `reference_source` 选择指定的当前体重来源。该字段只接受 `domains=["health.weight"]` 且已登记消费者的 `respond_to_record` 请求。服务先满足 `read_after` 新鲜度屏障，再核对来源授权与精确版本。如果来源不可见或由当前输入排除，返回 `404 NOT_FOUND_OR_NOT_VISIBLE`。已授权来源版本不一致时返回 `409 STALE_REFERENCE`。缺省使用 `recent` 通道。消费者与领域固定绑定，旧饮水注册沿用原领域。该切片的体重控制包含授权撤销与宿主清理。
 
 本次授权/用途内的必要约束先独立核对完整性，不受普通候选top-k/6项偏好或160候选cap静默截断。约束及最低元数据无法装入token_budget、max_items或32KiB时返回422 TOKEN_BUDGET_TOO_SMALL，details.limit_kind为token_budget/max_items/content_bytes，不发布可用bundle；约束适用性/当前性无法核验时返回503 FRESHNESS_UNAVAILABLE，到deadline为504 FRESHNESS_TIMEOUT，即使allow_safe_partial也不能丢约束后交付正文。
 
