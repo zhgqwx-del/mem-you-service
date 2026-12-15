@@ -35,6 +35,10 @@ export function fingerprint(value: unknown): string {
 }
 
 export const id = z.string().max(128).regex(/^[A-Za-z0-9][A-Za-z0-9._:-]*$/);
+export const NATIVE_CHAT_DOMAIN = "conversation.input";
+const recordDomain = z.enum(["hydration", "health.weight"]);
+export type RecordDomain = z.infer<typeof recordDomain>;
+export const isRecordDomain = (value: unknown): value is RecordDomain => recordDomain.safeParse(value).success;
 const positive = z.number().int().safe().positive();
 const cas = z.number().int().safe().nonnegative();
 const isoDay = /^\d{4}-\d{2}-\d{2}$/;
@@ -75,7 +79,10 @@ const occurred = z.object({
 }).strict();
 const structured = z.object({
   schema_id: id, schema_version: positive,
-  data: z.object({ value: z.string(), unit: z.string(), beverage_kind: z.string() }).strict(),
+  data: z.union([
+    z.object({ value: z.string(), unit: z.string(), beverage_kind: z.string() }).strict(),
+    z.object({ value: z.string(), unit: z.string(), measurement_method: z.string() }).strict(),
+  ]),
 }).strict();
 const document = z.object({
   source_id: id, source_group_id: id, about_entity_id: id.nullable(),
@@ -98,7 +105,7 @@ const document = z.object({
 export type SourceDocument = z.infer<typeof document>;
 export type InputSelector = z.infer<typeof selector>;
 
-function decode<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, payload: unknown): T {
+export function decode<T>(schema: z.ZodType<T, z.ZodTypeDef, unknown>, payload: unknown): T {
   const result = schema.safeParse(payload);
   if (result.success) return result.data;
   if (result.error.issues.some((issue) => issue.code === "unrecognized_keys")) {
@@ -135,7 +142,7 @@ export function idempotencyKey(value: string | undefined): string {
   return decode(id, value);
 }
 
-export function parseSource(payload: unknown): SourceDocument {
+export function parseSource(payload: unknown, enableNativeChat = false): SourceDocument {
   const input: SourceDocument = decode(document, payload);
   unique(input.domains);
   validateTimezone(input.timezone);
@@ -161,23 +168,55 @@ export function parseSource(payload: unknown): SourceDocument {
     || input.expected_source_version !== undefined || input.caller_revision_key) {
     throw invalid("Ordered import requires an external record and registered event identity.");
   }
-  if (input.source_kind === "agent_note" || input.origin_ref || input.input_origin_binding
+  if (input.source_kind === "agent_note" || input.input_origin_binding
     || input.lifecycle !== "active" || input.revision_intent === "authoritative_reconcile") throw unsupported();
 
   const content = input.content;
   if (!content || (!content.text && !content.structured)) throw invalidValue();
   const size = Buffer.byteLength(content.text ?? "") + (content.structured ? Buffer.byteLength(JSON.stringify(content.structured)) : 0);
   if (size > 16_384) throw tooLarge();
+  if (input.origin_ref || input.domains.includes(NATIVE_CHAT_DOMAIN)) {
+    if (!enableNativeChat || !input.origin_ref || input.mode !== "sync" || input.source_kind !== "user_input"
+      || input.domains.length !== 1 || input.domains[0] !== NATIVE_CHAT_DOMAIN) throw unsupported();
+    if (input.origin_ref.origin_revision !== 1) {
+      throw new ApiError(409, "SOURCE_MUTATION_UNSUPPORTED", "The registered source supports its original message only.");
+    }
+    if (input.expected_source_version !== 0) {
+      throw new ApiError(403, "SOURCE_WRITE_POLICY_DENIED", "The registered source only permits creation.");
+    }
+    if (!input.recorded_at || !content.text?.trim() || content.text.includes("\0") || !content.text.isWellFormed()
+      || content.structured || input.occurred || input.revision_intent || input.source_attestation) throw invalidValue();
+  }
+  if (input.domains.includes("health.weight") && (input.mode !== "ordered_import"
+    || input.domains.length !== 1 || content.structured?.schema_id !== "health.weight")) throw unsupported();
   if (content.structured) {
     const schema = content.structured;
-    const { value, unit, beverage_kind } = schema.data;
-    if (schema.schema_id !== "hydration.beverage" || schema.schema_version !== 1
-      || !/^\d+(?:\.\d{1,3})?$/.test(value) || value.length > 32 || Number(value) <= 0
-      || Number(value) > 10_000_000 || unit !== "ml" || !["water", "coffee", "tea", "milk", "other"].includes(beverage_kind)) {
+    const { data } = schema;
+    const { value, unit } = data;
+    if (schema.schema_version !== 1 || value.length > 32 || Number(value) <= 0) throw invalidValue();
+    if (schema.schema_id === "health.weight") {
+      if (input.domains.length !== 1 || input.domains[0] !== "health.weight" || !/^\d+(?:\.\d{1,4})?$/.test(value)
+        || Number(value) > 2_000 || unit !== "kg" || !("measurement_method" in data)
+        || !["user_reported", "user_confirmed", "device_reported", "estimated"].includes(data.measurement_method)) throw invalidValue();
+    } else if (schema.schema_id !== "hydration.beverage" || !/^\d+(?:\.\d{1,3})?$/.test(value)
+      || Number(value) > 10_000_000 || unit !== "ml" || !("beverage_kind" in data)
+      || !["water", "coffee", "tea", "milk", "other"].includes(data.beverage_kind)) {
       throw invalidValue();
     }
   }
   return input;
+}
+
+const readAfter = z.object({
+  write_token: z.string().min(1).max(2048).optional(),
+  external_barriers: z.array(z.object({ stream_id: id, through_seq: positive }).strict()).max(8).optional(),
+  required_sources: z.array(sourceRef).max(32).optional(),
+}).strict();
+export type ReadAfter = z.infer<typeof readAfter>;
+
+function validateReadAfter(after: ReadAfter | undefined) {
+  unique((after?.external_barriers ?? []).map(({ stream_id }) => stream_id));
+  unique((after?.required_sources ?? []).map(({ source_id }) => source_id));
 }
 
 const evidence = z.object({
@@ -186,11 +225,7 @@ const evidence = z.object({
   purpose: z.enum(["respond_to_record", "answer_history", "resolve_reference", "assist_correction"]).default("respond_to_record"),
   include_historical_assertions: z.boolean().optional(),
   consumer_context: z.object({ consumer_id: id, session_id: id, turn_id: id }).strict().optional(),
-  read_after: z.object({
-    write_token: z.string().min(1).max(2048).optional(),
-    external_barriers: z.array(z.object({ stream_id: id, through_seq: positive }).strict()).max(8).optional(),
-    required_sources: z.array(sourceRef).max(32).optional(),
-  }).strict().optional(),
+  read_after: readAfter.optional(),
   deadline_ms: z.number().int().min(100).max(3000).default(1800),
 }).strict();
 export type EvidenceRequest = z.infer<typeof evidence>;
@@ -198,8 +233,55 @@ export type EvidenceRequest = z.infer<typeof evidence>;
 export function parseEvidence(payload: unknown): EvidenceRequest {
   const value: EvidenceRequest = decode(evidence, payload);
   unique(value.refs.map((ref) => JSON.stringify([ref.kind, ref.id, ref.version])));
-  unique((value.read_after?.external_barriers ?? []).map(({ stream_id }) => stream_id));
-  unique((value.read_after?.required_sources ?? []).map(({ source_id }) => source_id));
+  validateReadAfter(value.read_after);
   if (value.refs.some((ref) => ref.kind !== "source") || value.include_historical_assertions || value.consumer_context) throw unsupported();
+  return value;
+}
+
+const prepare = z.object({
+  turn_ref: z.object({ session_id: id, turn_id: id }).strict(),
+  preparation_revision: positive.default(1),
+  consumer_id: id.optional(),
+  purpose: z.enum(["respond_to_record", "answer_history", "resolve_reference", "assist_correction"]),
+  about_entity_id: id,
+  current_input: z.object({ text: z.string().min(1).optional(), source_id: id.optional(), source_group_id: id.optional() }).strict(),
+  domains: z.array(id).min(1).max(8).default(["hydration"]),
+  reference_source: sourceRef.optional(),
+  time_basis: z.enum(["recorded_at", "occurred"]).default("occurred"),
+  read_after: readAfter.optional(),
+  token_budget: z.number().int().min(128).max(4000).default(1200),
+  tokenizer_id: z.string().min(1).max(64).optional(),
+  max_items: z.number().int().min(1).max(20).default(8),
+  deadline_ms: z.number().int().min(100).max(3000).default(1800),
+  degrade_policy: z.enum(["allow_safe_partial", "require_planned_channels"]).default("allow_safe_partial"),
+}).strict();
+export type PrepareRequest = z.infer<typeof prepare> & { domains: [RecordDomain] };
+
+export function parsePrepare(payload: unknown): PrepareRequest {
+  const value = decode(prepare, payload);
+  const input = value.current_input;
+  if (!input.source_id && !input.text) throw invalid("Context requires a trusted current source or text.");
+  if (input.text && Buffer.byteLength(input.text) > 4_096) throw tooLarge();
+  if (value.tokenizer_id && Buffer.byteLength(value.tokenizer_id) > 64) throw invalid("Tokenizer identifier exceeds 64 bytes.");
+  const domain = value.domains[0];
+  if (value.purpose !== "respond_to_record" || value.domains.length !== 1 || !isRecordDomain(domain)
+    || (domain === "health.weight" && !value.consumer_id) || (value.reference_source && domain !== "health.weight")
+    || (!value.consumer_id && !input.source_id && !input.source_group_id)) throw unsupported();
+  validateReadAfter(value.read_after);
+  return { ...value, domains: [domain] };
+}
+
+const validateBundles = z.object({
+  bundle_ids: z.array(id).min(1).max(32),
+  consumer_id: id.optional(),
+  read_after: readAfter.optional(),
+  deadline_ms: z.number().int().min(100).max(3000).default(800),
+}).strict();
+export type ValidateRequest = z.infer<typeof validateBundles>;
+
+export function parseValidate(payload: unknown): ValidateRequest {
+  const value = decode(validateBundles, payload) as ValidateRequest;
+  unique(value.bundle_ids);
+  validateReadAfter(value.read_after);
   return value;
 }

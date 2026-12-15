@@ -245,11 +245,11 @@ test("AC-MEM-007 validates the HTTP envelope, bytes, shape, schema and enabled r
   const malformed = source();
   malformed.content.structured.data.unit = "liters";
   error(await service.put(malformed, "units"), 422, "SCHEMA_VALUE_INVALID");
-  error(await service.request("/v1/context:prepare", { body: {} }), 422, "UNSUPPORTED_CAPABILITY");
+  error(await service.request("/v1/forget", { body: {} }), 422, "UNSUPPORTED_CAPABILITY");
   const capabilities = await service.request("/v1/capabilities");
   assert.equal(capabilities.status, 200);
   assert.deepEqual(capabilities.body.memory_api_versions, ["v1"]);
-  assert.deepEqual(capabilities.body.features, ["source_mirror", "evidence_batch_get"]);
+  assert.deepEqual(capabilities.body.features, ["source_mirror", "evidence_batch_get", "context_prepare", "bundle_validate", "remember", "revise"]);
   assert.deepEqual(capabilities.body.consumer_profiles, []);
   assert.equal(await env.count("operations"), 0);
   assert.equal(await env.count("source_revisions"), 0);

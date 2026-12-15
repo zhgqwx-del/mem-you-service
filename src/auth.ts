@@ -30,7 +30,10 @@ export function credential(headers: IncomingHttpHeaders): Credential {
 }
 
 export const scopeValues = (scope: Scope): [string, string] => [scope.tenant_id, scope.owner_id];
-const grantQuery = "SELECT *, COALESCE(expires_at <= clock_timestamp(), false) AS expired FROM grants";
+const grantQuery = `SELECT g.tenant_id,g.owner_id,g.grant_id,g.agent_id,g.caller_type,g.policy_epoch,
+  g.actions,g.entities,g.domains,g.streams, COALESCE(g.expires_at <= clock_timestamp(), false) AS expired,
+  (g.revoked OR EXISTS (SELECT 1 FROM lifecycle_revoked_grants r
+    WHERE (r.tenant_id,r.owner_id,r.grant_id)=(g.tenant_id,g.owner_id,g.grant_id))) AS revoked FROM grants g`;
 
 export function assertGrant(grant: Grant | undefined, epoch: number | undefined, action: string): Grant {
   if (!grant || grant.expired) throw new ApiError(401, "UNAUTHENTICATED", "A valid service credential is required.");
